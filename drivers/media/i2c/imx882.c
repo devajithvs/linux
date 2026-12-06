@@ -18,6 +18,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -64,6 +65,18 @@
 #define IMX882_REG_VTS			0x0340
 #define IMX882_REG_EXPOSURE		0x0202
 #define IMX882_EXPOSURE_MARGIN		100
+#define IMX882_EXPOSURE_MIN		1
+#define IMX882_EXPOSURE_MAX						\
+	(IMX882_VBLANK_DEFAULT + IMX882_HEIGHT - IMX882_EXPOSURE_MARGIN)
+/*
+ * T15's first-AE gain is 0x3f00, which is the part's 64x ceiling under the
+ * vendor stack's gain = 16384*1024 / (16384 - code) (F0581). Expose the raw
+ * code over the whole range so the AE can trade it against the shutter.
+ */
+#define IMX882_REG_GAIN			0x0204
+#define IMX882_GAIN_MIN			0
+#define IMX882_GAIN_MAX			0x3f00
+#define IMX882_GAIN_DEFAULT		IMX882_GAIN_MAX
 
 #define IMX882_QSC_BASE			0xc000
 #define IMX882_SRAM0_BASE		0xd200
@@ -125,6 +138,8 @@ struct imx882 {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *gain;
 	struct mutex lock;	/* serialises power and streaming */
 
 	const struct imx882_mode *mode;
@@ -165,33 +180,16 @@ static int imx882_write_u16(struct imx882 *sensor, u16 reg, u32 val)
 	return ret;
 }
 
-static int imx882_read_u16(struct imx882 *sensor, u16 reg, u16 *val)
-{
-	unsigned int hi, lo;
-	int ret;
-
-	ret = regmap_read(sensor->regmap, reg, &hi);
-	if (!ret)
-		ret = regmap_read(sensor->regmap, reg + 1, &lo);
-	if (!ret)
-		*val = (hi << 8) | lo;
-
-	return ret;
-}
-
 static int imx882_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx882 *sensor = container_of(ctrl->handler, struct imx882,
 					     ctrl_handler);
-	u16 exposure;
-	u32 vts;
+	u32 exposure, vts;
 	int ret;
 
-	/* VBLANK is the only writable control; it maps directly to VTS. */
-	if (ctrl->id != V4L2_CID_VBLANK)
+	if (ctrl->id != V4L2_CID_VBLANK && ctrl->id != V4L2_CID_EXPOSURE &&
+	    ctrl->id != V4L2_CID_ANALOGUE_GAIN)
 		return 0;
-
-	vts = IMX882_HEIGHT + ctrl->val;
 
 	mutex_lock(&sensor->lock);
 	if (!sensor->streaming) {
@@ -199,15 +197,24 @@ static int imx882_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
+	vts = IMX882_HEIGHT + sensor->vblank->val;
+	exposure = min_t(u32, sensor->exposure->val,
+			 vts - IMX882_EXPOSURE_MARGIN);
+
 	ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 1);
 	if (!ret) {
-		ret = imx882_write_u16(sensor, IMX882_REG_VTS, vts);
-		if (!ret) {
-			ret = imx882_read_u16(sensor, IMX882_REG_EXPOSURE,
-					      &exposure);
-			if (!ret && exposure > vts - IMX882_EXPOSURE_MARGIN)
-				ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE,
-						       vts - IMX882_EXPOSURE_MARGIN);
+		switch (ctrl->id) {
+		case V4L2_CID_VBLANK:
+			ret = imx882_write_u16(sensor, IMX882_REG_VTS, vts);
+			break;
+		case V4L2_CID_EXPOSURE:
+			ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE,
+					       exposure);
+			break;
+		case V4L2_CID_ANALOGUE_GAIN:
+			ret = imx882_write_u16(sensor, IMX882_REG_GAIN,
+					       ctrl->val);
+			break;
 		}
 	}
 	if (regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 0) && !ret)
@@ -215,8 +222,8 @@ static int imx882_set_ctrl(struct v4l2_ctrl *ctrl)
 	mutex_unlock(&sensor->lock);
 
 	if (ret)
-		dev_warn(sensor->sd.dev, "vblank %d failed (%d)\n", ctrl->val,
-			 ret);
+		dev_warn(sensor->sd.dev, "ctrl %#x = %d failed (%d)\n",
+			 ctrl->id, ctrl->val, ret);
 
 	return ret;
 }
@@ -281,8 +288,7 @@ static int imx882_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx882 *sensor = to_imx882(sd);
 	unsigned int mode = 0;
-	u16 exposure;
-	u32 vts;
+	u32 exposure, vts;
 	int ret;
 
 	mutex_lock(&sensor->lock);
@@ -366,19 +372,21 @@ static int imx882_s_stream(struct v4l2_subdev *sd, int enable)
 
 	/*
 	 * T15's 7076-line frame is the stock 16.6 fps. The blanking control is
-	 * authoritative: program VTS from it and keep the shutter inside the
-	 * frame, both latched by group hold.
+	 * authoritative: program VTS from it, then the shutter (kept inside
+	 * the frame) and the gain from their controls, all latched by group
+	 * hold.
 	 */
 	vts = IMX882_HEIGHT + sensor->vblank->val;
+	exposure = min_t(u32, sensor->exposure->val,
+			 vts - IMX882_EXPOSURE_MARGIN);
 	ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 1);
 	if (!ret)
 		ret = imx882_write_u16(sensor, IMX882_REG_VTS, vts);
-	if (!ret) {
-		ret = imx882_read_u16(sensor, IMX882_REG_EXPOSURE, &exposure);
-		if (!ret && exposure > vts - IMX882_EXPOSURE_MARGIN)
-			ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE,
-					       vts - IMX882_EXPOSURE_MARGIN);
-	}
+	if (!ret)
+		ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE, exposure);
+	if (!ret)
+		ret = imx882_write_u16(sensor, IMX882_REG_GAIN,
+				       sensor->gain->val);
 	if (!ret)
 		ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 0);
 	if (ret)
@@ -517,7 +525,7 @@ static int imx882_init_controls(struct imx882 *sensor)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdl, 4);
+	ret = v4l2_ctrl_handler_init(hdl, 6);
 	if (ret)
 		return ret;
 
@@ -547,6 +555,22 @@ static int imx882_init_controls(struct imx882 *sensor)
 					   IMX882_HBLANK);
 	if (sensor->hblank)
 		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	/*
+	 * The shutter is in lines and must stay inside the frame; the default
+	 * VTS (3900) is the shortest, so its VTS-100 is the control ceiling.
+	 * The gain is the part's raw code, the stock 0x3f00 by default, as
+	 * F0581 measured the sensor; the AE may lower it.
+	 */
+	sensor->exposure = v4l2_ctrl_new_std(hdl, &imx882_ctrl_ops,
+					     V4L2_CID_EXPOSURE,
+					     IMX882_EXPOSURE_MIN,
+					     IMX882_EXPOSURE_MAX, 1,
+					     IMX882_EXPOSURE_MAX);
+	sensor->gain = v4l2_ctrl_new_std(hdl, &imx882_ctrl_ops,
+					 V4L2_CID_ANALOGUE_GAIN,
+					 IMX882_GAIN_MIN, IMX882_GAIN_MAX, 1,
+					 IMX882_GAIN_DEFAULT);
 
 	if (!hdl->error)
 		return 0;
