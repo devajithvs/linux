@@ -657,7 +657,7 @@ MODULE_DEVICE_TABLE(of, imx882_of_match);
 
 static struct i2c_driver imx882_i2c_driver = {
 	.driver = {
-		.name = "imx882",
+		.name = "imx882-live",
 		.of_match_table = imx882_of_match,
 	},
 	.probe = imx882_probe,
