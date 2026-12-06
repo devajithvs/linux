@@ -47,6 +47,24 @@
 #define IMX882_LINK_FREQ		(4580566666LL)
 #define IMX882_PIXEL_RATE		(377487360LL)	/* 4096*3072*30 */
 
+/*
+ * Frame timing. The mode table fixes the line length at 0x1D4C = 7500 pixels
+ * (horizontal blanking 3404) and its own frame length at 0x0F3C = 3900 lines,
+ * which is 30.0 fps at this link. The stock T15 first-AE block then raises the
+ * frame length to 7076 lines (16.6 fps); V4L2_CID_VBLANK is the interface that
+ * sets it, and the shutter has to stay inside the frame (F0581).
+ */
+#define IMX882_HTS			7500
+#define IMX882_HBLANK			(IMX882_HTS - IMX882_WIDTH)
+#define IMX882_VTS_MIN			3900
+#define IMX882_VTS_MAX			0xffff
+#define IMX882_VBLANK_MIN		(IMX882_VTS_MIN - IMX882_HEIGHT)
+#define IMX882_VBLANK_MAX		(IMX882_VTS_MAX - IMX882_HEIGHT)
+#define IMX882_VBLANK_DEFAULT		IMX882_VBLANK_MIN
+#define IMX882_REG_VTS			0x0340
+#define IMX882_REG_EXPOSURE		0x0202
+#define IMX882_EXPOSURE_MARGIN		100
+
 #define IMX882_QSC_BASE			0xc000
 #define IMX882_SRAM0_BASE		0xd200
 #define IMX882_SRAM1_BASE		0xd300
@@ -105,6 +123,8 @@ struct imx882 {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx882_supplies)];
 	struct v4l2_ctrl_handler ctrl_handler;
+	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
 	struct mutex lock;	/* serialises power and streaming */
 
 	const struct imx882_mode *mode;
@@ -133,6 +153,77 @@ static int imx882_write_table(struct imx882 *sensor,
 
 	return 0;
 }
+
+static int imx882_write_u16(struct imx882 *sensor, u16 reg, u32 val)
+{
+	int ret;
+
+	ret = regmap_write(sensor->regmap, reg, (val >> 8) & 0xff);
+	if (!ret)
+		ret = regmap_write(sensor->regmap, reg + 1, val & 0xff);
+
+	return ret;
+}
+
+static int imx882_read_u16(struct imx882 *sensor, u16 reg, u16 *val)
+{
+	unsigned int hi, lo;
+	int ret;
+
+	ret = regmap_read(sensor->regmap, reg, &hi);
+	if (!ret)
+		ret = regmap_read(sensor->regmap, reg + 1, &lo);
+	if (!ret)
+		*val = (hi << 8) | lo;
+
+	return ret;
+}
+
+static int imx882_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct imx882 *sensor = container_of(ctrl->handler, struct imx882,
+					     ctrl_handler);
+	u16 exposure;
+	u32 vts;
+	int ret;
+
+	/* VBLANK is the only writable control; it maps directly to VTS. */
+	if (ctrl->id != V4L2_CID_VBLANK)
+		return 0;
+
+	vts = IMX882_HEIGHT + ctrl->val;
+
+	mutex_lock(&sensor->lock);
+	if (!sensor->streaming) {
+		mutex_unlock(&sensor->lock);
+		return 0;
+	}
+
+	ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 1);
+	if (!ret) {
+		ret = imx882_write_u16(sensor, IMX882_REG_VTS, vts);
+		if (!ret) {
+			ret = imx882_read_u16(sensor, IMX882_REG_EXPOSURE,
+					      &exposure);
+			if (!ret && exposure > vts - IMX882_EXPOSURE_MARGIN)
+				ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE,
+						       vts - IMX882_EXPOSURE_MARGIN);
+		}
+	}
+	if (regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 0) && !ret)
+		ret = -EIO;
+	mutex_unlock(&sensor->lock);
+
+	if (ret)
+		dev_warn(sensor->sd.dev, "vblank %d failed (%d)\n", ctrl->val,
+			 ret);
+
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops imx882_ctrl_ops = {
+	.s_ctrl = imx882_set_ctrl,
+};
 
 static int imx882_power_on(struct imx882 *sensor)
 {
@@ -190,6 +281,8 @@ static int imx882_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx882 *sensor = to_imx882(sd);
 	unsigned int mode = 0;
+	u16 exposure;
+	u32 vts;
 	int ret;
 
 	mutex_lock(&sensor->lock);
@@ -268,6 +361,26 @@ static int imx882_s_stream(struct v4l2_subdev *sd, int enable)
 	/* T15: first AE apply, then the frame header block */
 	ret = imx882_write_table(sensor, imx882_first_ae_regs,
 				 ARRAY_SIZE(imx882_first_ae_regs));
+	if (ret)
+		goto err_power;
+
+	/*
+	 * T15's 7076-line frame is the stock 16.6 fps. The blanking control is
+	 * authoritative: program VTS from it and keep the shutter inside the
+	 * frame, both latched by group hold.
+	 */
+	vts = IMX882_HEIGHT + sensor->vblank->val;
+	ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 1);
+	if (!ret)
+		ret = imx882_write_u16(sensor, IMX882_REG_VTS, vts);
+	if (!ret) {
+		ret = imx882_read_u16(sensor, IMX882_REG_EXPOSURE, &exposure);
+		if (!ret && exposure > vts - IMX882_EXPOSURE_MARGIN)
+			ret = imx882_write_u16(sensor, IMX882_REG_EXPOSURE,
+					       vts - IMX882_EXPOSURE_MARGIN);
+	}
+	if (!ret)
+		ret = regmap_write(sensor->regmap, IMX882_REG_GROUP_HOLD, 0);
 	if (ret)
 		goto err_power;
 
@@ -404,7 +517,7 @@ static int imx882_init_controls(struct imx882 *sensor)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdl, 2);
+	ret = v4l2_ctrl_handler_init(hdl, 4);
 	if (ret)
 		return ret;
 
@@ -419,6 +532,21 @@ static int imx882_init_controls(struct imx882 *sensor)
 	/* CAMSS reads this to derive the pixel and VFE clocks */
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, IMX882_PIXEL_RATE,
 			  IMX882_PIXEL_RATE, 1, IMX882_PIXEL_RATE);
+
+	/*
+	 * The mode's own 3900-line frame is 30 fps; T15 raises it to 7076
+	 * (16.6 fps). Default to the mode's rate; userspace may lengthen the
+	 * frame. The line length is fixed by the mode table.
+	 */
+	sensor->vblank = v4l2_ctrl_new_std(hdl, &imx882_ctrl_ops,
+					   V4L2_CID_VBLANK, IMX882_VBLANK_MIN,
+					   IMX882_VBLANK_MAX, 1,
+					   IMX882_VBLANK_DEFAULT);
+	sensor->hblank = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK,
+					   IMX882_HBLANK, IMX882_HBLANK, 1,
+					   IMX882_HBLANK);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	if (!hdl->error)
 		return 0;
