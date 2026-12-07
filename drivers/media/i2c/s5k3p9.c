@@ -2145,6 +2145,7 @@ out:
 static int s5k3p9_init_controls(struct s5k3p9 *sensor)
 {
 	struct v4l2_ctrl_handler *hdl = &sensor->ctrl_handler;
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
@@ -2164,10 +2165,20 @@ static int s5k3p9_init_controls(struct s5k3p9 *sensor)
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, S5K3P9_PIXEL_RATE,
 			  S5K3P9_PIXEL_RATE, 1, S5K3P9_PIXEL_RATE);
 
+	/* The DT orientation (front) and rotation reach libcamera as controls. */
+	ret = v4l2_fwnode_device_parse(sensor->sd.dev, &props);
+	if (ret)
+		goto error;
+
+	ret = v4l2_ctrl_new_fwnode_properties(hdl, NULL, &props);
+	if (ret)
+		goto error;
+
 	if (!hdl->error)
 		return 0;
 
 	ret = hdl->error;
+error:
 	v4l2_ctrl_handler_free(hdl);
 	sensor->sd.ctrl_handler = NULL;
 	return ret;

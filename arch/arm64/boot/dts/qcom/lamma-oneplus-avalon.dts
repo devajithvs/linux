@@ -1860,8 +1860,10 @@
 		pinctrl-0 = <&cam_mclk0_default &cam_reset15_default>;
 		pinctrl-names = "default";
 
-		/* The scene is 270 degrees counter-clockwise from the readout; the
-		 * correction is 90 degrees clockwise (owner's visual check). */
+		/* Rear: the scene is 270 degrees counter-clockwise from the
+		 * readout; the correction is 90 degrees clockwise (owner's
+		 * visual check). */
+		orientation = <1>;
 		rotation = <270>;
 
 		status = "okay";
@@ -1894,6 +1896,10 @@
 
 		pinctrl-0 = <&cam_mclk1_default &cam_reset1_default>;
 		pinctrl-names = "default";
+
+		/* Rear ultrawide: the same mounting as the main. */
+		orientation = <1>;
+		rotation = <270>;
 
 		port {
 			imx355_ep: endpoint {
@@ -1935,6 +1941,10 @@
 
 		pinctrl-0 = <&cam_mclk4_default &cam_reset3_default>;
 		pinctrl-names = "default";
+
+		/* Front: kiosk-era cam-preview used --rotate 90 for this sensor. */
+		orientation = <0>;
+		rotation = <90>;
 
 		status = "okay";
 
