@@ -522,6 +522,7 @@ out:
 static int imx882_init_controls(struct imx882 *sensor)
 {
 	struct v4l2_ctrl_handler *hdl = &sensor->ctrl_handler;
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
@@ -572,10 +573,24 @@ static int imx882_init_controls(struct imx882 *sensor)
 					 IMX882_GAIN_MIN, IMX882_GAIN_MAX, 1,
 					 IMX882_GAIN_DEFAULT);
 
+	/*
+	 * The module is mounted 90 degrees from the sensor's readout order
+	 * (the DT rotation property); libcamera reads the resulting control to
+	 * report properties::Rotation.
+	 */
+	ret = v4l2_fwnode_device_parse(sensor->sd.dev, &props);
+	if (ret)
+		goto error;
+
+	ret = v4l2_ctrl_new_fwnode_properties(hdl, &imx882_ctrl_ops, &props);
+	if (ret)
+		goto error;
+
 	if (!hdl->error)
 		return 0;
 
 	ret = hdl->error;
+error:
 	v4l2_ctrl_handler_free(hdl);
 	sensor->sd.ctrl_handler = NULL;
 	return ret;
