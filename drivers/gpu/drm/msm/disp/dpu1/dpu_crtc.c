@@ -904,9 +904,20 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct drm_encoder *encoder;
 
-	if (!crtc->state->enable) {
-		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_begin\n",
-				crtc->base.id, crtc->state->enable);
+	/*
+	 * A DPMS off commit (drm_atomic_connector_commit_dpms()) clears only
+	 * ACTIVE, leaving enable set and the mixers allocated.  atomic_check()
+	 * already treats that as a disabled CRTC (it zeroes new_perf and
+	 * returns), and dpu_crtc_disable() has just turned the pipeline off;
+	 * programming it here reaches the perf vote, the LM/SSPP setup and the
+	 * kickoff of a pipeline with a disabled encoder.  That is where KWin's
+	 * DPMS-off commit reset the phone (F0607).
+	 */
+	if (!crtc->state->enable ||
+	    !drm_atomic_crtc_effectively_active(crtc->state)) {
+		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, active %d, skip atomic_begin\n",
+				crtc->base.id, crtc->state->enable,
+				crtc->state->active);
 		return;
 	}
 
@@ -964,9 +975,12 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	unsigned long flags;
 	struct dpu_crtc_state *cstate;
 
-	if (!crtc->state->enable) {
-		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_flush\n",
-				crtc->base.id, crtc->state->enable);
+	/* Same DPMS-off commit as atomic_begin: nothing to flush or kick off. */
+	if (!crtc->state->enable ||
+	    !drm_atomic_crtc_effectively_active(crtc->state)) {
+		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, active %d, skip atomic_flush\n",
+				crtc->base.id, crtc->state->enable,
+				crtc->state->active);
 		return;
 	}
 
