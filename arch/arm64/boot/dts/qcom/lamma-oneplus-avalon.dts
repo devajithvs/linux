@@ -1860,8 +1860,9 @@
 		pinctrl-0 = <&cam_mclk0_default &cam_reset15_default>;
 		pinctrl-names = "default";
 
-		/* The module is mounted 90 degrees clockwise from the scene. */
-		rotation = <90>;
+		/* The scene is 270 degrees counter-clockwise from the readout; the
+		 * correction is 90 degrees clockwise (owner's visual check). */
+		rotation = <270>;
 
 		status = "okay";
 
