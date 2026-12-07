@@ -18,3 +18,6 @@ obj-$(CONFIG_SND_SOC_QDSP6_APM_LPASS_DAI) += q6apm-lpass-dais.o
 obj-$(CONFIG_SND_SOC_QDSP6_PRM) += q6prm.o
 obj-$(CONFIG_SND_SOC_QDSP6_PRM_LPASS_CLOCKS) += q6prm-clocks.o
 obj-$(CONFIG_SND_SOC_QDSP6_USB) += q6usb.o
+
+# Entry 14 / docs/plans/call-audio.md: load-time ADSP voice-service probe (test lane only, not committed)
+obj-m += q6voice_probe.o
