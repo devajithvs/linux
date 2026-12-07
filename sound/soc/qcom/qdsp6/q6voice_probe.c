@@ -2,39 +2,44 @@
 /*
  * q6voice_probe.c - does the ADSP expose the voice service (APR service 9, MVM) to the AP?
  *
- * Load-time probe for docs/plans/call-audio.md section 3. Finds q6apm's GPR device (the
- * packet router is already up: the sound card probed), allocates a dynamic GPR port, and
- * sends VSS_IVERSION_CMD_GET (0x00011378) to GPR service 9 on the ADSP domain. Logs the
- * response opcode, status and first payload word, or the send error / timeout. No audio,
- * no call, no codec write, no partition write; the dynamic port is freed at unload.
+ * The measurable first step of docs/plans/call-audio.md section 3. Bound to the
+ * "qcom,q6voice-probe" GPR child (reg = <9>) under the qcom,gpr node, this driver sends
+ * VSS_IVERSION_CMD_GET (0x00011378) to service 9 and, on any answer, the downstream
+ * MVM session create VSS_IMVM_CMD_CREATE_FULL_CONTROL_SESSION (0x000110FE, name
+ * "default modem voice"). It logs each result as one line. A version response (opcode
+ * 0x00011379, result 0) is PASS; a GPR basic-response error or a 5 s timeout is FAIL.
+ * No audio, no call, no codec write, no partition write.
  *
- * Pass: a response from service 9 (any opcode/version, result 0). A send error or no
- * response within 5 s is a fail; call-audio.md then retries the same question on an APR
- * ("qcom,apr") node before the packet-router route is called dead.
+ * The parent packet router is GPR (the same transport q6apm uses; the phone's ADSP
+ * glink channel is "adsp_apps" with qcom,gpr). An APR fallback is only for a GPR
+ * timeout, per the plan; a response with an error status is a measured FAIL, not a
+ * reason to switch transports.
  */
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/wait.h>
 
-#define VSS_IVERSION_CMD_GET	0x00011378u
-#define ADSP_MVM_SERVICE_ID	9
-#define PROBE_TIMEOUT		HZ
+#define VSS_IVERSION_CMD_GET			0x00011378u
+#define VSS_IMVM_CMD_CREATE_FULL_CONTROL_SESSION	0x000110FEu
+#define GPR_BASIC_RSP_RESULT			0x02001005u
+#define ADSP_MVM_SERVICE_ID			9
+#define SESSION_NAME_LEN			20
+#define PROBE_TIMEOUT				(5 * HZ)
 
 struct voice_probe {
 	struct device *dev;
+	u16 svc_id;
 	wait_queue_head_t wait;
-	gpr_port_t *port;
 	bool got;
 	u32 opcode;
+	u32 first;
 	u32 status;
-	u32 payload0;
 	int payload_size;
 };
-
-static struct voice_probe *vp;
 
 static int voice_probe_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 {
@@ -43,112 +48,128 @@ static int voice_probe_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 	p->got = true;
 	p->opcode = d->hdr.opcode;
 	p->payload_size = d->payload_size;
-	p->payload0 = 0;
+	p->first = 0;
+	p->status = 0;
 	if (d->payload_size >= 4)
-		memcpy(&p->payload0, d->payload, 4);
-	/* A basic response carries {opcode, status}; a version response carries the version. */
+		memcpy(&p->first, d->payload, 4);
 	if (d->payload_size >= 8)
 		memcpy(&p->status, d->payload + 4, 4);
-	else
-		p->status = 0;
 
-	dev_info(p->dev,
-		 "q6voice-probe: response opcode=%#x token=%#x payload=%d first=%#x second=%#x\n",
-		 d->hdr.opcode, d->hdr.token, d->payload_size, p->payload0, p->status);
+	dev_info(p->dev, "q6voice-probe: response opcode=%#x first=%#x status=%#x payload=%d\n",
+		 p->opcode, p->first, p->status, p->payload_size);
 	wake_up(&p->wait);
 	return 0;
 }
 
+static int voice_probe_send(struct apr_device *adev, struct voice_probe *p,
+			    u32 opcode, const void *payload, size_t len, u32 token)
+{
+	struct gpr_pkt *pkt;
+	int ret;
+
+	pkt = kzalloc(GPR_HDR_SIZE + len, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	pkt->hdr.version = GPR_PKT_VER;
+	pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
+	pkt->hdr.pkt_size = GPR_HDR_SIZE + len;
+	pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+	pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
+	pkt->hdr.src_port = adev->svc.id;
+	pkt->hdr.dest_port = adev->svc.id;
+	pkt->hdr.token = token;
+	pkt->hdr.opcode = opcode;
+	if (len)
+		memcpy((void *)pkt + GPR_HDR_SIZE, payload, len);
+
+	p->got = false;
+	dev_info(p->dev, "q6voice-probe: send opcode=%#x token=%#x size=%u\n",
+		 opcode, token, pkt->hdr.pkt_size);
+	ret = gpr_send_pkt(adev, pkt);
+	kfree(pkt);
+	if (ret < 0) {
+		dev_err(p->dev, "q6voice-probe: send opcode=%#x failed: %d\n", opcode, ret);
+		return ret;
+	}
+
+	if (!wait_event_timeout(p->wait, p->got, PROBE_TIMEOUT)) {
+		dev_err(p->dev, "q6voice-probe: opcode=%#x NO RESPONSE in %d s\n",
+			opcode, PROBE_TIMEOUT / HZ);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int voice_probe_probe(struct apr_device *adev)
+{
+	static const char session_name[SESSION_NAME_LEN] = "default modem voice";
+	struct voice_probe *p;
+	int ret;
+
+	p = devm_kzalloc(&adev->dev, sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->dev = &adev->dev;
+	p->svc_id = adev->svc.id;
+	init_waitqueue_head(&p->wait);
+	/* apr_device_probe() installs this only after probe returns; a probe-time command
+	 * needs it now or the response is dropped. */
+	adev->svc.callback = voice_probe_cb;
+	adev->svc.priv = p;
+
+	dev_info(p->dev, "q6voice-probe: service %u version=%u\n", adev->svc.id, adev->version);
+
+	ret = voice_probe_send(adev, p, VSS_IVERSION_CMD_GET, NULL, 0, 0x605);
+	if (ret) {
+		dev_err(p->dev, "q6voice-probe: RESULT FAIL (version: %d)\n", ret);
+	} else if (p->opcode == VSS_IVERSION_CMD_GET + 1) {
+		dev_info(p->dev, "q6voice-probe: RESULT PASS, version answer payload=%d\n",
+			 p->payload_size);
+	} else {
+		dev_err(p->dev, "q6voice-probe: RESULT FAIL, opcode=%#x status=%#x\n",
+			p->opcode, p->status);
+	}
+
+	/* The plan's second command: measure whether the MVM accepts a session create. */
+	ret = voice_probe_send(adev, p, VSS_IMVM_CMD_CREATE_FULL_CONTROL_SESSION,
+			       session_name, sizeof(session_name), 0x606);
+	if (ret)
+		dev_err(p->dev, "q6voice-probe: create session FAIL (%d)\n", ret);
+	else if (p->opcode == GPR_BASIC_RSP_RESULT && p->status == 0)
+		dev_info(p->dev, "q6voice-probe: create session ACCEPTED\n");
+	else
+		dev_err(p->dev, "q6voice-probe: create session FAIL opcode=%#x status=%#x\n",
+			p->opcode, p->status);
+
+	return 0;
+}
+
+static const struct of_device_id voice_probe_of_match[] = {
+	{ .compatible = "qcom,q6voice-probe" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, voice_probe_of_match);
+
+static struct apr_driver voice_probe_driver = {
+	.probe = voice_probe_probe,
+	.gpr_callback = voice_probe_cb,
+	.driver = {
+		.name = "q6voice-probe",
+		.of_match_table = voice_probe_of_match,
+	},
+};
+
 static int __init voice_probe_init(void)
 {
-	struct voice_probe *p;
-	struct apr_device *gdev;
-	static const u32 ports[] = { 1, 2, 3, 4, ADSP_MVM_SERVICE_ID, 0x7fff };
-	struct gpr_pkt *pkt;
-	struct device *d;
-	int ret, i;
-
-	d = bus_find_device_by_name(&aprbus, NULL, "gprsvc:service:2:1");
-	if (!d) {
-		pr_err("q6voice-probe: q6apm GPR device not found\n");
-		return -ENODEV;
-	}
-
-	p = kzalloc(sizeof(*p), GFP_KERNEL);
-	if (!p) {
-		ret = -ENOMEM;
-		goto err_put;
-	}
-	p->dev = d;
-	init_waitqueue_head(&p->wait);
-	gdev = to_apr_device(d);
-
-	p->port = gpr_alloc_port(gdev, d, voice_probe_cb, p);
-	if (IS_ERR(p->port)) {
-		ret = PTR_ERR(p->port);
-		dev_err(d, "q6voice-probe: port alloc failed: %d\n", ret);
-		goto err_free;
-	}
-
-	pkt = kzalloc(GPR_HDR_SIZE, GFP_KERNEL);
-	if (!pkt) {
-		ret = -ENOMEM;
-		goto err_port;
-	}
-	for (i = 0; i < ARRAY_SIZE(ports); i++) {
-		p->got = false;
-		p->payload0 = 0;
-		p->status = 0;
-		pkt->hdr.version = GPR_PKT_VER;
-		pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
-		pkt->hdr.pkt_size = GPR_HDR_SIZE;
-		pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
-		pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
-		pkt->hdr.src_port = p->port->id;
-		pkt->hdr.dest_port = ports[i];
-		pkt->hdr.token = 0x605 + i;
-		pkt->hdr.opcode = VSS_IVERSION_CMD_GET;
-
-		dev_info(d, "q6voice-probe: VSS_IVERSION_CMD_GET -> ADSP port %#x (src %#x)\n",
-			 ports[i], p->port->id);
-		ret = gpr_send_port_pkt(p->port, pkt);
-		if (ret < 0) {
-			dev_err(d, "q6voice-probe: port %#x send failed: %d\n", ports[i], ret);
-			continue;
-		}
-		if (!wait_event_timeout(p->wait, p->got, PROBE_TIMEOUT)) {
-			dev_info(d, "q6voice-probe: port %#x NO RESPONSE in %d s\n",
-				 ports[i], PROBE_TIMEOUT / HZ);
-			continue;
-		}
-		dev_info(d, "q6voice-probe: port %#x response opcode=%#x first=%#x status=%#x\n",
-			 ports[i], p->opcode, p->payload0, p->status);
-	}
-	kfree(pkt);
-	/* Keep the port allocated while the module is loaded; unload frees it. */
-	vp = p;
-	return 0;
-
-err_port:
-	gpr_free_port(p->port);
-err_free:
-	kfree(p);
-err_put:
-	put_device(d);
-	return ret;
+	return apr_driver_register(&voice_probe_driver);
 }
+module_init(voice_probe_init);
 
 static void __exit voice_probe_exit(void)
 {
-	if (vp) {
-		gpr_free_port(vp->port);
-		put_device(vp->dev);
-		kfree(vp);
-	}
-	pr_info("q6voice-probe: unloaded\n");
+	apr_driver_unregister(&voice_probe_driver);
 }
-
-module_init(voice_probe_init);
 module_exit(voice_probe_exit);
 
 MODULE_DESCRIPTION("Probe the ADSP voice service (APR 9) over GPR");

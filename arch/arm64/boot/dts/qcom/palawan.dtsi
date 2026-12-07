@@ -2789,6 +2789,18 @@
 							#clock-cells = <2>;
 						};
 					};
+
+					/* docs/plans/call-audio.md section 3: is the voice service
+					 * (APR service 9, MVM) exposed to the AP over GPR? Test
+					 * branch only; the driver logs the version and session-create
+					 * results and does nothing else.
+					 */
+					voice@9 {
+						compatible = "qcom,q6voice-probe";
+						reg = <9>;	/* APR_SVC_ADSP_MVM */
+						qcom,protection-domain = "avs/audio",
+									 "msm/adsp/audio_pd";
+					};
 				};
 			};
 		};
