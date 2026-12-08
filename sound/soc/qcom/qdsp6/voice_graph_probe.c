@@ -13,6 +13,9 @@
  * mode=1  out of band, wire blob (the 4-byte error code ACDB inserts, 93a92fa1)
  * mode=2  out of band, wire blob, one sub-graph (sg=0..4)
  * mode=3  in band, wire blob (control for the out-of-band transport)
+ * mode=4  out of band, the complete stock RX open payload (voice-rx.open.spf,
+ *         885e6a8a): five sub-graphs + per-block control links + VCPM voice-config
+ *         + the SCLU sub-graph connection blob, one APM_CMD_GRAPH_OPEN (F0664)
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -27,6 +30,7 @@
 #include <linux/soc/qcom/apr.h>
 
 #include "voice_graph_blob.h"
+#include "voice_open_blob.h"
 
 #define APM_CMD_GRAPH_OPEN			0x01001000
 #define APM_CMD_GRAPH_CLOSE			0x01001004
@@ -39,11 +43,11 @@
 #define APM_MEMORY_MAP_SHMEM8_4K_POOL		3
 #define APM_SVC_ID				1
 #define VG_TIMEOUT				(5 * HZ)
-#define VG_BUF_SIZE				4096
+#define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open");
 
 static int sg;
 module_param(sg, int, 0444);
@@ -321,7 +325,7 @@ static int __init vg_init(void)
 	u32 len;
 	int nsg, i, ret, status;
 
-	if (mode < 0 || mode > 3)
+	if (mode < 0 || mode > 4)
 		return -EINVAL;
 	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
 		return -EINVAL;
@@ -350,6 +354,10 @@ static int __init vg_init(void)
 	if (mode == 2) {
 		blob = vg_wire_spf + vg_wire_off[sg];
 		len = vg_wire_len[sg];
+	}
+	if (mode == 4) {
+		blob = vg_open_spf;
+		len = VG_OPEN_LEN;
 	}
 
 	if (mode != 3) {
