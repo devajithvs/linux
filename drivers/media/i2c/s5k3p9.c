@@ -69,6 +69,33 @@ MODULE_PARM_DESC(reg_override, "writes after the mode block: addr=val[:b],... (b
 #define S5K3P9_HEIGHT			1728
 
 /*
+ * Frame timing from the stock 82-entry mode block (F0481): line length
+ * 0x0342 = 6144 px and frame length 0x0340 = 3548 lines in its group-held
+ * apply, whose first exposure is 3545 lines and gain code 0x0200. F0531
+ * measured the delivered rate as 25.48 fps, matching 6144 x 3548 at the
+ * 559.5 MHz pixel clock.
+ */
+#define S5K3P9_HTS			6144
+#define S5K3P9_HBLANK			(S5K3P9_HTS - S5K3P9_WIDTH)
+#define S5K3P9_VTS_DEFAULT		3548
+#define S5K3P9_VBLANK_DEFAULT		(S5K3P9_VTS_DEFAULT - S5K3P9_HEIGHT)
+#define S5K3P9_VTS_MAX			0xffff
+#define S5K3P9_VBLANK_MIN		S5K3P9_VBLANK_DEFAULT
+#define S5K3P9_VBLANK_MAX		(S5K3P9_VTS_MAX - S5K3P9_HEIGHT)
+#define S5K3P9_EXPOSURE_MARGIN		3
+#define S5K3P9_EXPOSURE_MIN		1
+#define S5K3P9_EXPOSURE_DEFAULT		(S5K3P9_VTS_DEFAULT - S5K3P9_EXPOSURE_MARGIN)
+#define S5K3P9_EXPOSURE_MAX		S5K3P9_EXPOSURE_DEFAULT
+/*
+ * The MTK S5K3P9SP driver maps analogue gain (BASEGAIN = 1024) to 0x0204 as
+ * code = gain * 32 / 1024, so 32 is 1x and the mode apply's 0x200 is 16x,
+ * the part's declared ceiling (F0406).
+ */
+#define S5K3P9_GAIN_MIN			32
+#define S5K3P9_GAIN_MAX			512
+#define S5K3P9_GAIN_DEFAULT		S5K3P9_GAIN_MAX
+
+/*
  * PLL at the board's 19.2 MHz MCLK (registers 0x0136 and 0x0300-0x0312):
  *
  *   VCO    = MCLK / pre_pll_clk_div * pll_multiplier = 19.2 MHz / 5 * 255
@@ -99,6 +126,10 @@ MODULE_PARM_DESC(reg_override, "writes after the mode block: addr=val[:b],... (b
 #define S5K3P9_REG_ORIENTATION		0x0101
 #define S5K3P9_VFLIP			BIT(1)
 #define S5K3P9_HFLIP			BIT(0)
+#define S5K3P9_REG_GROUP_HOLD		0x0104
+#define S5K3P9_REG_EXPOSURE		0x0202
+#define S5K3P9_REG_ANALOGUE_GAIN	0x0204
+#define S5K3P9_REG_FRAME_LENGTH		0x0340
 
 /* word registers F0440's stream-on readback reports */
 #define S5K3P9_REG_LANE_MODE		0x0114
@@ -1815,6 +1846,11 @@ struct s5k3p9 {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(s5k3p9_supplies)];
 	struct v4l2_ctrl_handler ctrl_handler;
+	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *gain;
+	struct mutex lock;
 
 	const struct s5k3p9_mode *mode;
 	struct v4l2_mbus_framefmt fmt;
@@ -1897,6 +1933,60 @@ static int s5k3p9_apply_overrides(struct s5k3p9 *sensor)
 	return 0;
 }
 
+static int s5k3p9_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct s5k3p9 *sensor = container_of(ctrl->handler, struct s5k3p9,
+					     ctrl_handler);
+	u32 vts, exposure;
+	int ret;
+
+	if (ctrl->id != V4L2_CID_VBLANK && ctrl->id != V4L2_CID_EXPOSURE &&
+	    ctrl->id != V4L2_CID_ANALOGUE_GAIN)
+		return 0;
+
+	mutex_lock(&sensor->lock);
+	if (!sensor->streaming) {
+		mutex_unlock(&sensor->lock);
+		return 0;
+	}
+
+	vts = S5K3P9_HEIGHT + sensor->vblank->val;
+	exposure = min_t(u32, sensor->exposure->val,
+			 vts - S5K3P9_EXPOSURE_MARGIN);
+
+	ret = regmap_write(sensor->regmap, S5K3P9_REG_GROUP_HOLD, 0x0100);
+	if (!ret) {
+		switch (ctrl->id) {
+		case V4L2_CID_VBLANK:
+			ret = regmap_write(sensor->regmap,
+					   S5K3P9_REG_FRAME_LENGTH, vts);
+			break;
+		case V4L2_CID_EXPOSURE:
+			ret = regmap_write(sensor->regmap,
+					   S5K3P9_REG_EXPOSURE, exposure);
+			break;
+		case V4L2_CID_ANALOGUE_GAIN:
+			ret = regmap_write(sensor->regmap,
+					   S5K3P9_REG_ANALOGUE_GAIN,
+					   ctrl->val);
+			break;
+		}
+	}
+	if (regmap_write(sensor->regmap, S5K3P9_REG_GROUP_HOLD, 0x0000) && !ret)
+		ret = -EIO;
+	mutex_unlock(&sensor->lock);
+
+	if (ret)
+		dev_warn(sensor->sd.dev, "ctrl %#x = %d failed (%d)\n",
+			 ctrl->id, ctrl->val, ret);
+
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops s5k3p9_ctrl_ops = {
+	.s_ctrl = s5k3p9_set_ctrl,
+};
+
 static int s5k3p9_power_on(struct s5k3p9 *sensor)
 {
 	int ret;
@@ -1967,7 +2057,10 @@ static int s5k3p9_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct s5k3p9 *sensor = to_s5k3p9(sd);
 	unsigned int frame = 0;
+	u32 vts, exposure;
 	int ret, i;
+
+	mutex_lock(&sensor->lock);
 
 	if (!enable) {
 		/* the vendor's stop: 16-bit 0x0100 = 0x0003 (standby, 0x0101 = 3) */
@@ -1986,13 +2079,16 @@ static int s5k3p9_s_stream(struct v4l2_subdev *sd, int enable)
 		}
 		sensor->streaming = false;
 		pm_runtime_put(sd->dev);
+		mutex_unlock(&sensor->lock);
 		return 0;
 	}
 
 	/* the power-up table was written by runtime_resume */
 	ret = pm_runtime_resume_and_get(sd->dev);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&sensor->lock);
 		return ret;
+	}
 
 	/* the mode registers are written in software standby */
 	ret = regmap_write(sensor->regmap8, S5K3P9_REG_CTRL_MODE,
@@ -2006,6 +2102,30 @@ static int s5k3p9_s_stream(struct v4l2_subdev *sd, int enable)
 		goto err_pm;
 
 	ret = s5k3p9_apply_overrides(sensor);
+	if (ret)
+		goto err_pm;
+
+	/*
+	 * The controls are authoritative over the mode table's group-held
+	 * apply: program VTS and the shutter (kept inside the frame) and the
+	 * gain from them, all latched by group hold, before stream-on.
+	 */
+	vts = S5K3P9_HEIGHT + sensor->vblank->val;
+	exposure = min_t(u32, sensor->exposure->val,
+			 vts - S5K3P9_EXPOSURE_MARGIN);
+	ret = regmap_write(sensor->regmap, S5K3P9_REG_GROUP_HOLD, 0x0100);
+	if (!ret)
+		ret = regmap_write(sensor->regmap, S5K3P9_REG_FRAME_LENGTH,
+				   vts);
+	if (!ret)
+		ret = regmap_write(sensor->regmap, S5K3P9_REG_EXPOSURE,
+				   exposure);
+	if (!ret)
+		ret = regmap_write(sensor->regmap, S5K3P9_REG_ANALOGUE_GAIN,
+				   sensor->gain->val);
+	if (!ret)
+		ret = regmap_write(sensor->regmap, S5K3P9_REG_GROUP_HOLD,
+				   0x0000);
 	if (ret)
 		goto err_pm;
 
@@ -2024,15 +2144,17 @@ static int s5k3p9_s_stream(struct v4l2_subdev *sd, int enable)
 		dev_warn(sensor->sd.dev, "stream on: 0x0101 write failed (%d)\n",
 			 ret);
 
-	/* a few frame periods at 30.3 fps, so 0x0005 has advanced */
+	/* a few frame periods at 25.5 fps, so 0x0005 has advanced */
 	msleep(100);
 	s5k3p9_stream_report(sensor, "stream on");
 
 	sensor->streaming = true;
+	mutex_unlock(&sensor->lock);
 	return 0;
 
 err_pm:
 	pm_runtime_put(sd->dev);
+	mutex_unlock(&sensor->lock);
 	return ret;
 }
 
@@ -2149,7 +2271,7 @@ static int s5k3p9_init_controls(struct s5k3p9 *sensor)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdl, 2);
+	ret = v4l2_ctrl_handler_init(hdl, 6);
 	if (ret)
 		return ret;
 
@@ -2164,6 +2286,33 @@ static int s5k3p9_init_controls(struct s5k3p9 *sensor)
 	/* CAMSS reads this to derive the pixel clock and, if needed, the link */
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, S5K3P9_PIXEL_RATE,
 			  S5K3P9_PIXEL_RATE, 1, S5K3P9_PIXEL_RATE);
+
+	/*
+	 * libcamera 0.7 rejects a sensor without the four mandatory controls
+	 * before it reads Location/Rotation (step 57). They carry the mode
+	 * table's own timing (F0481): line length 6144, frame length 3548 and
+	 * its first exposure 3545; the gain is the part's raw 0x0204 code.
+	 */
+	sensor->vblank = v4l2_ctrl_new_std(hdl, &s5k3p9_ctrl_ops,
+					   V4L2_CID_VBLANK,
+					   S5K3P9_VBLANK_MIN,
+					   S5K3P9_VBLANK_MAX, 1,
+					   S5K3P9_VBLANK_DEFAULT);
+	sensor->hblank = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK,
+					   S5K3P9_HBLANK, S5K3P9_HBLANK, 1,
+					   S5K3P9_HBLANK);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	sensor->exposure = v4l2_ctrl_new_std(hdl, &s5k3p9_ctrl_ops,
+					     V4L2_CID_EXPOSURE,
+					     S5K3P9_EXPOSURE_MIN,
+					     S5K3P9_EXPOSURE_MAX, 1,
+					     S5K3P9_EXPOSURE_DEFAULT);
+	sensor->gain = v4l2_ctrl_new_std(hdl, &s5k3p9_ctrl_ops,
+					 V4L2_CID_ANALOGUE_GAIN,
+					 S5K3P9_GAIN_MIN, S5K3P9_GAIN_MAX, 1,
+					 S5K3P9_GAIN_DEFAULT);
 
 	/* The DT orientation (front) and rotation reach libcamera as controls. */
 	ret = v4l2_fwnode_device_parse(sensor->sd.dev, &props);
@@ -2288,6 +2437,8 @@ static int s5k3p9_probe(struct i2c_client *client)
 	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
 	if (ret)
 		return ret;
+
+	mutex_init(&sensor->lock);
 
 	ret = s5k3p9_init_controls(sensor);
 	if (ret)
