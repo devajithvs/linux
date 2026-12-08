@@ -438,6 +438,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		pr_err("noirq suspend of devices failed\n");
 		goto Platform_early_resume;
 	}
+	pr_info("nord4-pm: noirq suspend done\n");
 	error = platform_suspend_prepare_noirq(state);
 	if (error)
 		goto Platform_wake;
@@ -446,7 +447,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Platform_wake;
 
 	if (state == PM_SUSPEND_TO_IDLE) {
+		pr_info("nord4-pm: s2idle enter\n");
 		s2idle_loop();
+		pr_info("nord4-pm: s2idle woke\n");
 		goto Platform_wake;
 	}
 

@@ -936,7 +936,9 @@ static void dpm_noirq_resume_devices(pm_message_t state)
  */
 void dpm_resume_noirq(pm_message_t state)
 {
+	pr_info("nord4-pm: noirq resume start\n");
 	dpm_noirq_resume_devices(state);
+	pr_info("nord4-pm: noirq resume done\n");
 
 	resume_device_irqs();
 	device_wakeup_disarm_wake_irqs();
