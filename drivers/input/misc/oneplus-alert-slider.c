@@ -254,7 +254,8 @@ static void slider_work(struct work_struct *work)
 	}
 
 out:
-	schedule_delayed_work(&priv->work, msecs_to_jiffies(SLIDER_POLL_MS));
+	queue_delayed_work(system_freezable_wq, &priv->work,
+			  msecs_to_jiffies(SLIDER_POLL_MS));
 }
 
 static void slider_cancel_work(void *data)
@@ -376,7 +377,7 @@ static int slider_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, slider_cancel_work, priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to set up the poll work\n");
-	schedule_delayed_work(&priv->work, 0);
+	queue_delayed_work(system_freezable_wq, &priv->work, 0);
 
 	return 0;
 }
