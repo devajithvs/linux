@@ -586,13 +586,15 @@
 	 * First free range above the splash carveout: [0xe1d40000, 0xf3800000)
 	 * is reserved by neither the stock 1001 base DTB nor the Avalon dtbo.
 	 * Size and buffer split are the downstream ramoops_region values.
+	 * The region is mapped unbuffered: a cached mapping leaves the console
+	 * of a hard reset torn, with old and new bytes mixed.
 	 */
 	ramoops@e6440000 {
 		compatible = "ramoops";
 		reg = <0 0xe6440000 0 0x240000>;
 		console-size = <0x40000>;
 		pmsg-size = <0x200000>;
-		mem-type = <2>;
+		mem-type = <1>;
 	};
 };
 
