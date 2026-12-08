@@ -678,5 +678,5 @@ static void __exit vg_exit(void)
 module_init(vg_init);
 module_exit(vg_exit);
 
-MODULE_DESCRIPTION("Send the stock voice RX graph to the ADSP APM and log the answer");
+MODULE_DESCRIPTION("Send the stock voice RX/TX graphs to the ADSP APM, apply stock cal, prepare and start");
 MODULE_LICENSE("GPL");
