@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * voice_graph_probe.c - send the stock RX voice graph to the ADSP as an APM graph open
+ *
+ * The measurable step of docs/plans/call-audio.md section 3.2. The blob is the stock
+ * ODM voice RX graph decoded from acdb_cal.acdb (F0632, scripts/audioreach_voice_graph.py).
+ * It goes to the APM (GPR port 1) as APM_CMD_GRAPH_OPEN: out of band in shared memory,
+ * the way GSL sends it, or in band as a control. The module logs the GPR response opcode
+ * and status, then closes the graph and unmaps. No PCM, no call, no codec and no
+ * partition write; the graph is opened and closed in the same load.
+ *
+ * mode=0  out of band, raw ACDB spf blob (build/voice-topology/voice-rx.spf, 46d9c65c)
+ * mode=1  out of band, wire blob (the 4-byte error code ACDB inserts, 93a92fa1)
+ * mode=2  out of band, wire blob, one sub-graph (sg=0..4)
+ * mode=3  in band, wire blob (control for the out-of-band transport)
+ */
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/wait.h>
+#include <linux/err.h>
+#include <linux/dma-mapping.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/soc/qcom/apr.h>
+
+#include "voice_graph_blob.h"
+
+#define APM_CMD_GRAPH_OPEN			0x01001000
+#define APM_CMD_GRAPH_CLOSE			0x01001004
+#define APM_CMD_SHARED_MEM_MAP_REGIONS		0x0100100C
+#define APM_CMD_SHARED_MEM_UNMAP_REGIONS	0x0100100D
+#define APM_CMD_RSP_SHARED_MEM_MAP_REGIONS	0x02001001
+#define GPR_BASIC_RSP_RESULT			0x02001005
+#define APM_PARAM_ID_SUB_GRAPH_LIST		0x08001005
+#define APM_MODULE_INSTANCE_ID			0x00000001
+#define APM_MEMORY_MAP_SHMEM8_4K_POOL		3
+#define APM_SVC_ID				1
+#define VG_TIMEOUT				(5 * HZ)
+#define VG_BUF_SIZE				4096
+
+static int mode;
+module_param(mode, int, 0444);
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire");
+
+static int sg;
+module_param(sg, int, 0444);
+MODULE_PARM_DESC(sg, "sub-graph index for mode=2");
+
+struct vg_probe {
+	struct device *dev;
+	gpr_port_t *port;
+	wait_queue_head_t wait;
+	bool done;
+	u32 opcode;
+	u32 token;
+	u32 w0;
+	u32 w1;
+	int len;
+};
+
+struct vg_cmd_hdr {
+	u32 lsw;
+	u32 msw;
+	u32 handle;
+	u32 size;
+} __packed;
+
+struct vg_map_cmd {
+	u16 pool;
+	u16 num_regions;
+	u32 flags;
+	u32 lsw;
+	u32 msw;
+	u32 size;
+} __packed;
+
+static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
+{
+	struct vg_probe *p = priv;
+
+	p->opcode = d->hdr.opcode;
+	p->token = d->hdr.token;
+	p->len = d->payload_size;
+	p->w0 = 0;
+	p->w1 = 0;
+	if (d->payload_size >= 4)
+		memcpy(&p->w0, d->payload, 4);
+	if (d->payload_size >= 8)
+		memcpy(&p->w1, d->payload + 4, 4);
+	dev_info(p->dev, "voice-graph-probe: response opcode=%#x token=%#x payload=%d w0=%#x w1=%#x\n",
+		 p->opcode, p->token, p->len, p->w0, p->w1);
+	p->done = true;
+	wake_up(&p->wait);
+	return 0;
+}
+
+static int vg_send(struct vg_probe *p, u32 opcode, u32 token, const void *body, size_t len)
+{
+	struct gpr_pkt *pkt;
+	int size = GPR_HDR_SIZE + len;
+	int ret;
+
+	pkt = kzalloc(size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	pkt->hdr.version = GPR_PKT_VER;
+	pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
+	pkt->hdr.pkt_size = size;
+	pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+	pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
+	pkt->hdr.src_port = p->port->id;
+	pkt->hdr.dest_port = APM_SVC_ID;
+	pkt->hdr.token = token;
+	pkt->hdr.opcode = opcode;
+	if (len)
+		memcpy(pkt->payload, body, len);
+
+	p->done = false;
+	p->w0 = 0;
+	p->w1 = 0;
+	p->len = 0;
+	dev_info(p->dev, "voice-graph-probe: send opcode=%#x token=%#x size=%d\n",
+		 opcode, token, size);
+	ret = gpr_send_port_pkt(p->port, pkt);
+	kfree(pkt);
+	if (ret < 0) {
+		dev_err(p->dev, "voice-graph-probe: opcode=%#x send failed: %d\n", opcode, ret);
+		return ret;
+	}
+
+	if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
+		dev_err(p->dev, "voice-graph-probe: opcode=%#x NO RESPONSE in %d s\n",
+			opcode, VG_TIMEOUT / HZ);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int vg_map(struct vg_probe *p, dma_addr_t phys, u32 size, u32 *handle)
+{
+	struct vg_map_cmd cmd = {
+		.pool = APM_MEMORY_MAP_SHMEM8_4K_POOL,
+		.num_regions = 1,
+		.flags = 0,
+		.lsw = lower_32_bits(phys),
+		.msw = upper_32_bits(phys),
+		.size = size,
+	};
+	int ret;
+
+	ret = vg_send(p, APM_CMD_SHARED_MEM_MAP_REGIONS, 0x101, &cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+
+	if (p->opcode != APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) {
+		dev_err(p->dev, "voice-graph-probe: map answered %#x, not the map response\n",
+			p->opcode);
+		return -EPROTO;
+	}
+	if (!p->w0) {
+		dev_err(p->dev, "voice-graph-probe: map returned handle 0\n");
+		return -EIO;
+	}
+	*handle = p->w0;
+	dev_info(p->dev, "voice-graph-probe: mapped %pad as handle %#x\n", &phys, *handle);
+	return 0;
+}
+
+static int vg_unmap(struct vg_probe *p, u32 handle)
+{
+	return vg_send(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, 0x105, &handle, sizeof(handle));
+}
+
+static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 handle,
+			 const u8 *blob, u32 len)
+{
+	struct vg_cmd_hdr hdr = {
+		.size = len,
+	};
+
+	if (oob) {
+		hdr.lsw = lower_32_bits(phys);
+		hdr.msw = upper_32_bits(phys);
+		hdr.handle = handle;
+		return vg_send(p, APM_CMD_GRAPH_OPEN, 0x102, &hdr, sizeof(hdr));
+	} else {
+		struct gpr_pkt *pkt;
+		int size = GPR_HDR_SIZE + sizeof(hdr) + len;
+		int ret;
+
+		pkt = kzalloc(size, GFP_KERNEL);
+		if (!pkt)
+			return -ENOMEM;
+		pkt->hdr.version = GPR_PKT_VER;
+		pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
+		pkt->hdr.pkt_size = size;
+		pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+		pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
+		pkt->hdr.src_port = p->port->id;
+		pkt->hdr.dest_port = APM_SVC_ID;
+		pkt->hdr.token = 0x102;
+		pkt->hdr.opcode = APM_CMD_GRAPH_OPEN;
+		memcpy(pkt->payload, &hdr, sizeof(hdr));
+		memcpy((u8 *)pkt->payload + sizeof(hdr), blob, len);
+
+		p->done = false;
+		p->w0 = 0;
+		p->w1 = 0;
+		p->len = 0;
+		dev_info(p->dev, "voice-graph-probe: send in-band opcode=%#x size=%d\n",
+			 APM_CMD_GRAPH_OPEN, size);
+		ret = gpr_send_port_pkt(p->port, pkt);
+		kfree(pkt);
+		if (ret < 0)
+			return ret;
+		if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
+			dev_err(p->dev, "voice-graph-probe: in-band open NO RESPONSE\n");
+			return -ETIMEDOUT;
+		}
+		return 0;
+	}
+}
+
+static int vg_graph_close(struct vg_probe *p, bool oob, dma_addr_t phys, u32 handle,
+			  u8 *buf, const u32 *sgs, int n)
+{
+	u32 plen = 4 * (1 + n);
+	u32 total = 16 + plen; /* apm_module_param_data + sub-graph list */
+	u8 body[64] = { 0 };
+	u32 *w = (u32 *)body;
+
+	if (total > sizeof(body))
+		return -EINVAL;
+
+	/* struct apm_module_param_data: miid, param_id, param_size, error_code */
+	w[0] = APM_MODULE_INSTANCE_ID;
+	w[1] = APM_PARAM_ID_SUB_GRAPH_LIST;
+	w[2] = plen;
+	w[3] = 0;
+	w[4] = n;
+	memcpy(&w[5], sgs, n * sizeof(u32));
+
+	if (oob) {
+		struct vg_cmd_hdr hdr = {
+			.lsw = lower_32_bits(phys),
+			.msw = upper_32_bits(phys),
+			.handle = handle,
+			.size = total,
+		};
+
+		memcpy(buf, body, total);
+		return vg_send(p, APM_CMD_GRAPH_CLOSE, 0x103, &hdr, sizeof(hdr));
+	} else {
+		struct gpr_pkt *pkt;
+		int size = GPR_HDR_SIZE + sizeof(struct vg_cmd_hdr) + total;
+		int ret;
+		struct vg_cmd_hdr hdr = { .size = total };
+
+		pkt = kzalloc(size, GFP_KERNEL);
+		if (!pkt)
+			return -ENOMEM;
+		pkt->hdr.version = GPR_PKT_VER;
+		pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
+		pkt->hdr.pkt_size = size;
+		pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+		pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
+		pkt->hdr.src_port = p->port->id;
+		pkt->hdr.dest_port = APM_SVC_ID;
+		pkt->hdr.token = 0x103;
+		pkt->hdr.opcode = APM_CMD_GRAPH_CLOSE;
+		memcpy(pkt->payload, &hdr, sizeof(hdr));
+		memcpy((u8 *)pkt->payload + sizeof(hdr), body, total);
+
+		p->done = false;
+		p->w0 = 0;
+		p->w1 = 0;
+		p->len = 0;
+		dev_info(p->dev, "voice-graph-probe: send in-band close size=%d\n", size);
+		ret = gpr_send_port_pkt(p->port, pkt);
+		kfree(pkt);
+		if (ret < 0)
+			return ret;
+		if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
+			dev_err(p->dev, "voice-graph-probe: in-band close NO RESPONSE\n");
+			return -ETIMEDOUT;
+		}
+		return 0;
+	}
+}
+
+static int vg_graph_status(struct vg_probe *p, u32 opcode, const char *what)
+{
+	if (p->opcode != GPR_BASIC_RSP_RESULT) {
+		dev_err(p->dev, "voice-graph-probe: %s answered opcode=%#x, not a basic response\n",
+			what, p->opcode);
+		return -EPROTO;
+	}
+	if (p->w0 != opcode) {
+		dev_err(p->dev, "voice-graph-probe: %s basic response for %#x, expected %#x\n",
+			what, p->w0, opcode);
+		return -EPROTO;
+	}
+	return (int)p->w1;
+}
+
+static int __init vg_init(void)
+{
+	struct vg_probe *p = NULL;
+	struct platform_device *dai = NULL;
+	struct device_node *np;
+	struct device *gprdev;
+	u8 *buf = NULL;
+	dma_addr_t phys = 0;
+	u32 handle = 0;
+	u32 sgs[VG_NUM_SG];
+	const u8 *blob;
+	u32 len;
+	int nsg, i, ret, status;
+
+	if (mode < 0 || mode > 3)
+		return -EINVAL;
+	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
+		return -EINVAL;
+
+	gprdev = bus_find_device_by_name(&aprbus, NULL, "gprsvc:service:2:1");
+	if (!gprdev) {
+		pr_err("voice-graph-probe: q6apm GPR device not found\n");
+		return -ENODEV;
+	}
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p) {
+		ret = -ENOMEM;
+		goto out_put;
+	}
+	p->dev = gprdev;
+	init_waitqueue_head(&p->wait);
+	p->port = gpr_alloc_port(to_apr_device(gprdev), gprdev, vg_cb, p);
+	if (IS_ERR(p->port)) {
+		ret = PTR_ERR(p->port);
+		goto out_free;
+	}
+
+	blob = mode == 0 ? vg_raw_spf : vg_wire_spf;
+	len = mode == 0 ? VG_RAW_LEN : VG_WIRE_LEN;
+	if (mode == 2) {
+		blob = vg_wire_spf + vg_wire_off[sg];
+		len = vg_wire_len[sg];
+	}
+
+	if (mode != 3) {
+		np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-dais");
+		if (!np) {
+			dev_err(p->dev, "voice-graph-probe: q6apm-dais node not found\n");
+			ret = -ENODEV;
+			goto out_port;
+		}
+		dai = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!dai) {
+			dev_err(p->dev, "voice-graph-probe: q6apm-dais device not found\n");
+			ret = -ENODEV;
+			goto out_port;
+		}
+		buf = dma_alloc_coherent(&dai->dev, VG_BUF_SIZE, &phys, GFP_KERNEL);
+		if (!buf) {
+			dev_err(p->dev, "voice-graph-probe: dma_alloc_coherent failed\n");
+			ret = -ENOMEM;
+			goto out_dai;
+		}
+		dev_info(p->dev, "voice-graph-probe: mode=%d blob=%u B phys=%pad\n",
+			 mode, len, &phys);
+		memcpy(buf, blob, len);
+		ret = vg_map(p, phys, VG_BUF_SIZE, &handle);
+		if (ret)
+			goto out_buf;
+	} else {
+		dev_info(p->dev, "voice-graph-probe: mode=3 in-band blob=%u B\n", len);
+	}
+
+	ret = vg_graph_open(p, mode != 3, phys, handle, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: graph open transport failed: %d\n", ret);
+		goto out_map;
+	}
+
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status == 0)
+		dev_info(p->dev, "voice-graph-probe: OPEN ACCEPTED status 0\n");
+	else
+		dev_info(p->dev, "voice-graph-probe: OPEN REJECTED status %#x\n", status);
+
+	/* The sub-graphs to close: the one opened, or all of the graph's. */
+	if (mode == 2) {
+		nsg = 1;
+		sgs[0] = vg_sg_id[sg];
+	} else {
+		nsg = VG_NUM_SG;
+		for (i = 0; i < nsg; i++)
+			sgs[i] = vg_sg_id[i];
+	}
+
+	ret = vg_graph_close(p, mode != 3, phys, handle, buf, sgs, nsg);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: graph close transport failed: %d\n", ret);
+		goto out_map;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_CLOSE, "close");
+	dev_info(p->dev, "voice-graph-probe: CLOSE status %#x\n", status);
+
+	if (mode != 3) {
+		ret = vg_unmap(p, handle);
+		if (ret)
+			dev_err(p->dev, "voice-graph-probe: unmap transport failed: %d\n", ret);
+		else
+			dev_info(p->dev, "voice-graph-probe: UNMAP status %#x\n",
+				 vg_graph_status(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, "unmap"));
+		handle = 0;
+	}
+	ret = 0;
+
+out_map:
+	if (mode != 3 && handle)
+		vg_unmap(p, handle);
+out_buf:
+	if (buf)
+		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf, phys);
+out_dai:
+	if (dai)
+		put_device(&dai->dev);
+out_port:
+	gpr_free_port(p->port);
+out_free:
+	kfree(p);
+	dev_info(gprdev, "voice-graph-probe: done\n");
+out_put:
+	put_device(gprdev);
+	return ret;
+}
+
+static void __exit vg_exit(void)
+{
+	pr_info("voice-graph-probe: unloaded\n");
+}
+
+module_init(vg_init);
+module_exit(vg_exit);
+
+MODULE_DESCRIPTION("Send the stock voice RX graph to the ADSP APM and log the answer");
+MODULE_LICENSE("GPL");
