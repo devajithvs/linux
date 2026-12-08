@@ -486,14 +486,18 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	pm_sleep_enable_secondary_cpus();
 
  Platform_wake:
+	pr_info("nord4-pm: platform resume noirq start\n");
 	platform_resume_noirq(state);
+	pr_info("nord4-pm: platform resume noirq done\n");
 	dpm_resume_noirq(PMSG_RESUME);
 
  Platform_early_resume:
 	platform_resume_early(state);
 
  Devices_early_resume:
+	pr_info("nord4-pm: resume early start\n");
 	dpm_resume_early(PMSG_RESUME);
+	pr_info("nord4-pm: resume early done\n");
 
  Platform_finish:
 	platform_resume_finish(state);
@@ -538,7 +542,9 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Resume_devices:
 	suspend_test_start();
+	pr_info("nord4-pm: resume devices start\n");
 	dpm_resume_end(PMSG_RESUME);
+	pr_info("nord4-pm: resume devices done\n");
 	suspend_test_finish("resume devices");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
 	console_resume_all();
@@ -646,6 +652,7 @@ int pm_suspend(suspend_state_t state)
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);
 	dpm_save_errno(error);
+	pr_info("nord4-pm: before suspend exit\n");
 	pr_info("suspend exit\n");
 	return error;
 }

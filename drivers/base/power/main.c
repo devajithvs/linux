@@ -905,6 +905,7 @@ static void dpm_noirq_resume_devices(pm_message_t state)
 	while (!list_empty(&dpm_noirq_list)) {
 		dev = to_device(dpm_noirq_list.next);
 		list_move_tail(&dev->power.entry, &dpm_late_early_list);
+		pr_info("nord4-pm: noirq resume %s\n", dev_name(dev));
 
 		if (!dpm_async_fn(dev, async_resume_noirq)) {
 			get_device(dev);
@@ -1236,6 +1237,7 @@ void dpm_resume(pm_message_t state)
 	while (!list_empty(&dpm_suspended_list)) {
 		dev = to_device(dpm_suspended_list.next);
 		list_move_tail(&dev->power.entry, &dpm_prepared_list);
+		pr_info("nord4-pm: resume %s\n", dev_name(dev));
 
 		if (!dpm_async_fn(dev, async_resume)) {
 			get_device(dev);
