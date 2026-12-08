@@ -1254,14 +1254,16 @@
  * and the stock camera overlays drive as two LEDs. Two measurements fix the
  * description here. The LED class name is composed from color and function,
  * and Phosh's and Plasma's flashlight plugins match only `*:flash`/`*:torch`
- * (phosh src/udev-manager.c v0.54, libflashlightplugin.so), so the children
- * carry those two functions and no enumerator; `white:flash-0` matches
- * neither. The circuits are the stock pairs 1+4 and 2+3: the overlay's pairs
- * 1+2 and 3+4 light nothing on this board (F0474, F0475). Only the torch is
- * described — no flash-max-* properties, so the strobe path stays
- * unreachable — and each LED is limited to a tenth of the downstream torch
- * current of 500 mA per channel (qcom/pmxr2230.dtsi:167-201), which the
- * driver splits across the two channels.
+ * (phosh src/udev-manager.c v0.54, libflashlightplugin.so), but they do not
+ * pick the same name: Phosh keeps the first match and Plasma's helper takes
+ * `*:torch`, so a per-pair DTS lets each shell's tile light a different
+ * emitter and leaves the other pair at ITARGET 0 (owner 2026-12-08: one LED
+ * full, the other dim). One class device over all four channels gives either
+ * tile's single write both emitters: the circuits are the stock pairs 1+4
+ * and 2+3, each pair one LED (F0474, F0475). Only the torch is described —
+ * no flash-max-* properties, so the strobe path stays unreachable — and 2 A
+ * across four channels is the stock 500 mA per channel, 1 A per LED (F0476),
+ * which the driver's torch clamp (0xed) also enforces.
  */
 &pm7550_flash {
 	status = "okay";
@@ -1269,15 +1271,8 @@
 	led-0 {
 		function = LED_FUNCTION_TORCH;
 		color = <LED_COLOR_ID_WHITE>;
-		led-sources = <1>, <4>;
-		led-max-microamp = <50000>;
-	};
-
-	led-1 {
-		function = LED_FUNCTION_FLASH;
-		color = <LED_COLOR_ID_WHITE>;
-		led-sources = <2>, <3>;
-		led-max-microamp = <50000>;
+		led-sources = <1>, <2>, <3>, <4>;
+		led-max-microamp = <2000000>;
 	};
 };
 
