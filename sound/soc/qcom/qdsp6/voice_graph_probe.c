@@ -16,6 +16,8 @@
  * mode=4  out of band, the complete stock RX open payload (voice-rx.open.spf,
  *         885e6a8a): five sub-graphs + per-block control links + VCPM voice-config
  *         + the SCLU sub-graph connection blob, one APM_CMD_GRAPH_OPEN (F0664)
+ * mode=5  transport control only: map the same buffer, APM_CMD_GET_SPF_STATE,
+ *         unmap; no graph open, no close
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -36,7 +38,9 @@
 #define APM_CMD_GRAPH_CLOSE			0x01001004
 #define APM_CMD_SHARED_MEM_MAP_REGIONS		0x0100100C
 #define APM_CMD_SHARED_MEM_UNMAP_REGIONS	0x0100100D
+#define APM_CMD_GET_SPF_STATE			0x01001021
 #define APM_CMD_RSP_SHARED_MEM_MAP_REGIONS	0x02001001
+#define APM_CMD_RSP_GET_SPF_STATE		0x02001007
 #define GPR_BASIC_RSP_RESULT			0x02001005
 #define APM_PARAM_ID_SUB_GRAPH_LIST		0x08001005
 #define APM_MODULE_INSTANCE_ID			0x00000001
@@ -47,7 +51,7 @@
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap");
 
 static int sg;
 module_param(sg, int, 0444);
@@ -325,7 +329,7 @@ static int __init vg_init(void)
 	u32 len;
 	int nsg, i, ret, status;
 
-	if (mode < 0 || mode > 4)
+	if (mode < 0 || mode > 5)
 		return -EINVAL;
 	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
 		return -EINVAL;
@@ -355,7 +359,7 @@ static int __init vg_init(void)
 		blob = vg_wire_spf + vg_wire_off[sg];
 		len = vg_wire_len[sg];
 	}
-	if (mode == 4) {
+	if (mode == 4 || mode == 5) {
 		blob = vg_open_spf;
 		len = VG_OPEN_LEN;
 	}
@@ -388,6 +392,32 @@ static int __init vg_init(void)
 			goto out_buf;
 	} else {
 		dev_info(p->dev, "voice-graph-probe: mode=3 in-band blob=%u B\n", len);
+	}
+
+	if (mode == 5) {
+		/* Transport control: the map is answered, the APM answers a command
+		 * with no graph, the unmap is answered. No APM_CMD_GRAPH_OPEN is sent.
+		 */
+		ret = vg_send(p, APM_CMD_GET_SPF_STATE, 0x106, NULL, 0);
+		if (ret)
+			goto out_map;
+		if (p->opcode != APM_CMD_RSP_GET_SPF_STATE) {
+			dev_err(p->dev, "voice-graph-probe: SPF state answered opcode=%#x\n",
+				p->opcode);
+			ret = -EPROTO;
+			goto out_map;
+		}
+		dev_info(p->dev, "voice-graph-probe: SPF STATE %u (%s)\n", p->w0,
+			 p->w0 == 1 ? "READY" : "NOT_READY");
+		ret = vg_unmap(p, handle);
+		if (ret)
+			dev_err(p->dev, "voice-graph-probe: unmap transport failed: %d\n", ret);
+		else
+			dev_info(p->dev, "voice-graph-probe: UNMAP status %#x\n",
+				 vg_graph_status(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, "unmap"));
+		handle = 0;
+		ret = 0;
+		goto out_buf;
 	}
 
 	ret = vg_graph_open(p, mode != 3, phys, handle, blob, len);
