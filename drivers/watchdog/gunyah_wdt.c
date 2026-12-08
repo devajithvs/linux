@@ -69,19 +69,13 @@ static int gunyah_wdt_call(unsigned long func_id, unsigned long arg1,
 	return gunyah_error_remap(res.a0);
 }
 
-static int gunyah_wdt_start(struct watchdog_device *wdd)
+/* Set the timeout and enable the watchdog.  It must be disabled first. */
+static int gunyah_wdt_enable(struct watchdog_device *wdd)
 {
-	unsigned int timeout_ms;
+	unsigned int timeout_ms = wdd->timeout * 1000;
 	struct device *dev = wdd->parent;
 	int ret;
 
-	ret = gunyah_wdt_call(GUNYAH_WDT_CONTROL, WDT_CTRL_DISABLE, 0);
-	if (ret && watchdog_active(wdd)) {
-		dev_err(dev, "%s: Failed to stop gunyah wdt %d\n", __func__, ret);
-		return ret;
-	}
-
-	timeout_ms = wdd->timeout * 1000;
 	ret = gunyah_wdt_call(GUNYAH_WDT_SET_TIME, timeout_ms, timeout_ms);
 	if (ret) {
 		dev_err(dev, "%s: Failed to set timeout for gunyah wdt %d\n",
@@ -94,6 +88,20 @@ static int gunyah_wdt_start(struct watchdog_device *wdd)
 		dev_err(dev, "%s: Failed to start gunyah wdt %d\n", __func__, ret);
 
 	return ret;
+}
+
+static int gunyah_wdt_start(struct watchdog_device *wdd)
+{
+	struct device *dev = wdd->parent;
+	int ret;
+
+	ret = gunyah_wdt_call(GUNYAH_WDT_CONTROL, WDT_CTRL_DISABLE, 0);
+	if (ret && watchdog_active(wdd)) {
+		dev_err(dev, "%s: Failed to stop gunyah wdt %d\n", __func__, ret);
+		return ret;
+	}
+
+	return gunyah_wdt_enable(wdd);
 }
 
 static int gunyah_wdt_stop(struct watchdog_device *wdd)
@@ -311,12 +319,34 @@ static void gunyah_wdt_remove(struct platform_device *pdev)
 	gunyah_wdt_stop(wdd);
 }
 
+static void gunyah_wdt_log_status(struct device *dev, const char *what)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_1_1_smc(GUNYAH_WDT_STATUS, 0, 0, &res);
+	dev_info(dev, "%s: status ret=%lu ctl=%lu since_ping_ms=%lu\n",
+		 what, res.a0, res.a1, res.a2);
+}
+
+/*
+ * Stopping the watchdog for the sleep works (the hypervisor accepts DISABLE
+ * while it is enabled), so it is off for the whole suspend and cannot bite in
+ * s2idle.  It must be re-enabled on the way out: the hypervisor rejects a
+ * second DISABLE with -EINVAL, so resume() must not go through start().
+ */
 static int gunyah_wdt_suspend(struct device *dev)
 {
 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+	int ret;
 
-	if (watchdog_active(wdd))
-		gunyah_wdt_stop(wdd);
+	if (!watchdog_active(wdd))
+		return 0;
+
+	ret = gunyah_wdt_stop(wdd);
+	if (ret)
+		dev_warn(dev, "suspend: failed to stop (%d)\n", ret);
+
+	gunyah_wdt_log_status(dev, "suspend");
 
 	return 0;
 }
@@ -324,9 +354,16 @@ static int gunyah_wdt_suspend(struct device *dev)
 static int gunyah_wdt_resume(struct device *dev)
 {
 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+	int ret;
 
-	if (watchdog_active(wdd))
-		gunyah_wdt_start(wdd);
+	if (!watchdog_active(wdd))
+		return 0;
+
+	ret = gunyah_wdt_enable(wdd);
+	if (ret)
+		dev_err(dev, "resume: failed to re-enable (%d)\n", ret);
+
+	gunyah_wdt_log_status(dev, "resume");
 
 	return 0;
 }
