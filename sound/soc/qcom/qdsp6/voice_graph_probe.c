@@ -18,6 +18,21 @@
  *         + the SCLU sub-graph connection blob, one APM_CMD_GRAPH_OPEN (F0664)
  * mode=5  transport control only: map the same buffer, APM_CMD_GET_SPF_STATE,
  *         unmap; no graph open, no close
+ * mode=6  in band, the complete stock TX open payload (voice-tx.open.spf:
+ *         three TX sub-graphs + VCPM config + SCLU connection records)
+ * mode=7  in band, RX+TX union in one APM_CMD_GRAPH_OPEN
+ *         (voice-rx-tx.open.spf: both GKVs concatenated)
+ * mode=8  mode 7 open, then stock VCCD cal as in-band APM_CMD_SET_CFG, then
+ *         APM_CMD_GRAPH_PREPARE and APM_CMD_GRAPH_START (all 8 sub-graphs),
+ *         then STOP and CLOSE
+ * mode=9  the same sequence for the RX graph only (stock's first graph)
+ * mode=10 the same sequence for the TX graph only
+ *
+ * No mode sends out of band: every OOB open of this payload resets the SoC
+ * below the AP (F0651/F0655/F0667/F0669).  Calibration is the stock VCCD
+ * default-CKV parameter list (scripts/audioreach_voice_cal.py); GSL's own
+ * transport for it is shared memory, which is why it is converted to
+ * APM_CMD_SET_CFG here.
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -33,9 +48,16 @@
 
 #include "voice_graph_blob.h"
 #include "voice_open_blob.h"
+#include "voice_tx_blob.h"
+#include "voice_rxtx_blob.h"
+#include "voice_cal_blob.h"
 
 #define APM_CMD_GRAPH_OPEN			0x01001000
+#define APM_CMD_GRAPH_PREPARE			0x01001001
+#define APM_CMD_GRAPH_START			0x01001002
+#define APM_CMD_GRAPH_STOP			0x01001003
 #define APM_CMD_GRAPH_CLOSE			0x01001004
+#define APM_CMD_SET_CFG				0x01001006
 #define APM_CMD_SHARED_MEM_MAP_REGIONS		0x0100100C
 #define APM_CMD_SHARED_MEM_UNMAP_REGIONS	0x0100100D
 #define APM_CMD_GET_SPF_STATE			0x01001021
@@ -48,10 +70,21 @@
 #define APM_SVC_ID				1
 #define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
+/*
+ * In-band ceiling for a graph-open payload, from source:
+ * qcom_glink_smem.c allocates SMEM_GLINK_NATIVE_XPRT_FIFO_0 as SZ_16K (16384 B);
+ * qcom_glink_tx() rejects hlen + dlen >= tx_pipe->length with -EINVAL, where
+ * hlen is struct glink_tx_data_req (16 B on the stack in __qcom_glink_send);
+ * the GPR header is 24 B and apm_cmd_header_t is 16 B.  So the blob payload
+ * must be <= 16384 - 1 - 16 - 24 - 16 = 16327 B.  rpmsg_trysend() (apr.c) also
+ * needs a remote intent at least that large, so the practical limit can be
+ * lower; the driver logs the transport failure if so.
+ */
+#define VG_INBAND_MAX_BLOB			16327
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence");
 
 static int sg;
 module_param(sg, int, 0444);
@@ -84,6 +117,8 @@ struct vg_map_cmd {
 	u32 msw;
 	u32 size;
 } __packed;
+
+static int vg_graph_status(struct vg_probe *p, u32 opcode, const char *what);
 
 static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 {
@@ -183,6 +218,31 @@ static int vg_unmap(struct vg_probe *p, u32 handle)
 	return vg_send(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, 0x105, &handle, sizeof(handle));
 }
 
+static int vg_inband_cmd(struct vg_probe *p, u32 opcode, u32 token,
+			 const void *body, size_t len, const char *what)
+{
+	struct vg_cmd_hdr hdr = {
+		.size = len,
+	};
+	u8 *payload;
+	int ret;
+
+	if (len > U32_MAX - sizeof(hdr))
+		return -E2BIG;
+
+	payload = kmalloc(sizeof(hdr) + len, GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+	memcpy(payload, &hdr, sizeof(hdr));
+	memcpy(payload + sizeof(hdr), body, len);
+
+	dev_info(p->dev, "voice-graph-probe: send in-band %s opcode=%#x payload=%zu\n",
+		 what, opcode, len);
+	ret = vg_send(p, opcode, token, payload, sizeof(hdr) + len);
+	kfree(payload);
+	return ret;
+}
+
 static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 handle,
 			 const u8 *blob, u32 len)
 {
@@ -195,42 +255,45 @@ static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 hand
 		hdr.msw = upper_32_bits(phys);
 		hdr.handle = handle;
 		return vg_send(p, APM_CMD_GRAPH_OPEN, 0x102, &hdr, sizeof(hdr));
-	} else {
-		struct gpr_pkt *pkt;
-		int size = GPR_HDR_SIZE + sizeof(hdr) + len;
-		int ret;
-
-		pkt = kzalloc(size, GFP_KERNEL);
-		if (!pkt)
-			return -ENOMEM;
-		pkt->hdr.version = GPR_PKT_VER;
-		pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
-		pkt->hdr.pkt_size = size;
-		pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
-		pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
-		pkt->hdr.src_port = p->port->id;
-		pkt->hdr.dest_port = APM_SVC_ID;
-		pkt->hdr.token = 0x102;
-		pkt->hdr.opcode = APM_CMD_GRAPH_OPEN;
-		memcpy(pkt->payload, &hdr, sizeof(hdr));
-		memcpy((u8 *)pkt->payload + sizeof(hdr), blob, len);
-
-		p->done = false;
-		p->w0 = 0;
-		p->w1 = 0;
-		p->len = 0;
-		dev_info(p->dev, "voice-graph-probe: send in-band opcode=%#x size=%d\n",
-			 APM_CMD_GRAPH_OPEN, size);
-		ret = gpr_send_port_pkt(p->port, pkt);
-		kfree(pkt);
-		if (ret < 0)
-			return ret;
-		if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
-			dev_err(p->dev, "voice-graph-probe: in-band open NO RESPONSE\n");
-			return -ETIMEDOUT;
-		}
-		return 0;
 	}
+
+	if (len > VG_INBAND_MAX_BLOB) {
+		dev_err(p->dev, "voice-graph-probe: payload %u B exceeds the in-band "
+			"GPR/GLINK limit %u B\n", len, VG_INBAND_MAX_BLOB);
+		return -E2BIG;
+	}
+
+	return vg_inband_cmd(p, APM_CMD_GRAPH_OPEN, 0x102, blob, len, "open");
+}
+
+static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
+		     const u32 *sgs, int n, const char *what)
+{
+	u32 plen = 4 * (1 + n);
+	u32 total = 16 + plen; /* apm_module_param_data + sub-graph list */
+	u32 *w;
+	int ret, status;
+
+	w = kzalloc(total, GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+
+	/* struct apm_module_param_data: miid, param_id, param_size, error_code */
+	w[0] = APM_MODULE_INSTANCE_ID;
+	w[1] = APM_PARAM_ID_SUB_GRAPH_LIST;
+	w[2] = plen;
+	w[3] = 0;
+	w[4] = n;
+	memcpy(&w[5], sgs, n * sizeof(u32));
+
+	ret = vg_inband_cmd(p, opcode, token, w, total, what);
+	kfree(w);
+	if (ret)
+		return ret;
+
+	status = vg_graph_status(p, opcode, what);
+	dev_info(p->dev, "voice-graph-probe: %s status %#x\n", what, status);
+	return status;
 }
 
 static int vg_graph_close(struct vg_probe *p, bool oob, dma_addr_t phys, u32 handle,
@@ -262,42 +325,113 @@ static int vg_graph_close(struct vg_probe *p, bool oob, dma_addr_t phys, u32 han
 
 		memcpy(buf, body, total);
 		return vg_send(p, APM_CMD_GRAPH_CLOSE, 0x103, &hdr, sizeof(hdr));
-	} else {
-		struct gpr_pkt *pkt;
-		int size = GPR_HDR_SIZE + sizeof(struct vg_cmd_hdr) + total;
-		int ret;
-		struct vg_cmd_hdr hdr = { .size = total };
-
-		pkt = kzalloc(size, GFP_KERNEL);
-		if (!pkt)
-			return -ENOMEM;
-		pkt->hdr.version = GPR_PKT_VER;
-		pkt->hdr.hdr_size = GPR_PKT_HEADER_WORD_SIZE;
-		pkt->hdr.pkt_size = size;
-		pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
-		pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
-		pkt->hdr.src_port = p->port->id;
-		pkt->hdr.dest_port = APM_SVC_ID;
-		pkt->hdr.token = 0x103;
-		pkt->hdr.opcode = APM_CMD_GRAPH_CLOSE;
-		memcpy(pkt->payload, &hdr, sizeof(hdr));
-		memcpy((u8 *)pkt->payload + sizeof(hdr), body, total);
-
-		p->done = false;
-		p->w0 = 0;
-		p->w1 = 0;
-		p->len = 0;
-		dev_info(p->dev, "voice-graph-probe: send in-band close size=%d\n", size);
-		ret = gpr_send_port_pkt(p->port, pkt);
-		kfree(pkt);
-		if (ret < 0)
-			return ret;
-		if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
-			dev_err(p->dev, "voice-graph-probe: in-band close NO RESPONSE\n");
-			return -ETIMEDOUT;
-		}
-		return 0;
 	}
+
+	return vg_sg_cmd(p, APM_CMD_GRAPH_CLOSE, 0x103, sgs, n, "close");
+}
+
+static int vg_cal_send(struct vg_probe *p, const u32 *sgs, int n)
+{
+	int i, j, ret, status;
+
+	for (i = 0; i < VG_CAL_NUM_SG; i++) {
+		bool wanted = false;
+
+		for (j = 0; j < n; j++)
+			if (vg_cal_sg[i].sg_id == sgs[j])
+				wanted = true;
+		if (!wanted)
+			continue;
+
+		ret = vg_inband_cmd(p, APM_CMD_SET_CFG, 0x107 + i,
+				    vg_cal_sg[i].data, vg_cal_sg[i].len, "cal");
+		if (ret)
+			return ret;
+		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
+		dev_info(p->dev, "voice-graph-probe: CAL sg %#x %u B status %#x\n",
+			 vg_cal_sg[i].sg_id, vg_cal_sg[i].len, status);
+	}
+	return 0;
+}
+
+static int vg_open_only(struct vg_probe *p, const u8 *blob, u32 len,
+			const u32 *sgs, int n, const char *label)
+{
+	int ret, status;
+
+	dev_info(p->dev, "voice-graph-probe: %s: in-band open %u B, %d sgs\n",
+		 label, len, n);
+	ret = vg_graph_open(p, false, 0, 0, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
+			label, ret);
+		return ret;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status == 0)
+		dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+	else
+		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x\n",
+			 label, status);
+
+	ret = vg_graph_close(p, false, 0, 0, NULL, sgs, n);
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
+			label, ret);
+	return ret ? ret : status;
+}
+
+static int vg_sequence(struct vg_probe *p, const u8 *blob, u32 len,
+		       const u32 *sgs, int n, const char *label)
+{
+	int ret, status;
+
+	dev_info(p->dev, "voice-graph-probe: %s: open %u B, cal, prepare, start, "
+		 "stop, close (%d sgs)\n", label, len, n);
+	ret = vg_graph_open(p, false, 0, 0, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
+			label, ret);
+		return ret;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x, "
+			 "no cal/prepare/start\n", label, status);
+		goto close;
+	}
+	dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+
+	ret = vg_cal_send(p, sgs, n);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s cal transport failed: %d\n",
+			label, ret);
+		goto close;
+	}
+
+	status = vg_sg_cmd(p, APM_CMD_GRAPH_PREPARE, 0x104, sgs, n, "prepare");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: %s PREPARE status %#x, no start\n",
+			 label, status);
+		goto close;
+	}
+
+	status = vg_sg_cmd(p, APM_CMD_GRAPH_START, 0x108, sgs, n, "start");
+	if (status == 0) {
+		dev_info(p->dev, "voice-graph-probe: %s GRAPH STARTED status 0\n",
+			 label);
+		vg_sg_cmd(p, APM_CMD_GRAPH_STOP, 0x109, sgs, n, "stop");
+	} else {
+		dev_info(p->dev, "voice-graph-probe: %s START status %#x\n",
+			 label, status);
+	}
+
+close:
+	ret = vg_graph_close(p, false, 0, 0, NULL, sgs, n);
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
+			label, ret);
+	return ret ? ret : 0;
 }
 
 static int vg_graph_status(struct vg_probe *p, u32 opcode, const char *what)
@@ -324,12 +458,14 @@ static int __init vg_init(void)
 	u8 *buf = NULL;
 	dma_addr_t phys = 0;
 	u32 handle = 0;
-	u32 sgs[VG_NUM_SG];
+	u32 sgs_buf[VG_RXTX_NUM_SG];
+	const u32 *sgs = sgs_buf;
 	const u8 *blob;
 	u32 len;
+	bool oob;
 	int nsg, i, ret, status;
 
-	if (mode < 0 || mode > 5)
+	if (mode < 0 || mode > 10)
 		return -EINVAL;
 	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
 		return -EINVAL;
@@ -353,18 +489,66 @@ static int __init vg_init(void)
 		goto out_free;
 	}
 
-	blob = mode == 0 ? vg_raw_spf : vg_wire_spf;
-	len = mode == 0 ? VG_RAW_LEN : VG_WIRE_LEN;
-	if (mode == 2) {
+	switch (mode) {
+	case 0:
+		blob = vg_raw_spf;
+		len = VG_RAW_LEN;
+		nsg = VG_NUM_SG;
+		for (i = 0; i < nsg; i++)
+			sgs_buf[i] = vg_sg_id[i];
+		break;
+	case 2:
 		blob = vg_wire_spf + vg_wire_off[sg];
 		len = vg_wire_len[sg];
-	}
-	if (mode == 4 || mode == 5) {
+		nsg = 1;
+		sgs_buf[0] = vg_sg_id[sg];
+		break;
+	case 3:
+		blob = vg_wire_spf;
+		len = VG_WIRE_LEN;
+		nsg = VG_NUM_SG;
+		for (i = 0; i < nsg; i++)
+			sgs_buf[i] = vg_sg_id[i];
+		break;
+	case 4:
+	case 5:
 		blob = vg_open_spf;
 		len = VG_OPEN_LEN;
+		nsg = VG_NUM_SG;
+		for (i = 0; i < nsg; i++)
+			sgs_buf[i] = vg_sg_id[i];
+		break;
+	case 6:
+	case 10:
+		blob = vg_tx_open_spf;
+		len = VG_TX_OPEN_LEN;
+		nsg = VG_TX_NUM_SG;
+		sgs = vg_tx_sg_id;
+		break;
+	case 7:
+	case 8:
+		blob = vg_rxtx_open_spf;
+		len = VG_RXTX_OPEN_LEN;
+		nsg = VG_RXTX_NUM_SG;
+		sgs = vg_rxtx_sg_id;
+		break;
+	case 9:
+		blob = vg_open_spf;
+		len = VG_OPEN_LEN;
+		nsg = VG_NUM_SG;
+		sgs = vg_sg_id;
+		break;
+	default: /* mode 1 */
+		blob = vg_wire_spf;
+		len = VG_WIRE_LEN;
+		nsg = VG_NUM_SG;
+		for (i = 0; i < nsg; i++)
+			sgs_buf[i] = vg_sg_id[i];
+		break;
 	}
 
-	if (mode != 3) {
+	oob = mode <= 5 && mode != 3;
+	if (oob) {
 		np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-dais");
 		if (!np) {
 			dev_err(p->dev, "voice-graph-probe: q6apm-dais node not found\n");
@@ -391,7 +575,8 @@ static int __init vg_init(void)
 		if (ret)
 			goto out_buf;
 	} else {
-		dev_info(p->dev, "voice-graph-probe: mode=3 in-band blob=%u B\n", len);
+		dev_info(p->dev, "voice-graph-probe: mode=%d in-band blob=%u B "
+			 "limit=%u B\n", mode, len, VG_INBAND_MAX_BLOB);
 	}
 
 	if (mode == 5) {
@@ -420,7 +605,22 @@ static int __init vg_init(void)
 		goto out_buf;
 	}
 
-	ret = vg_graph_open(p, mode != 3, phys, handle, blob, len);
+	if (mode == 6)
+		ret = vg_open_only(p, blob, len, sgs, nsg, "TX");
+	else if (mode == 7)
+		ret = vg_open_only(p, blob, len, sgs, nsg, "RX+TX");
+	else if (mode == 8)
+		ret = vg_sequence(p, blob, len, sgs, nsg, "RX+TX");
+	else if (mode == 9)
+		ret = vg_sequence(p, blob, len, sgs, nsg, "RX");
+	else if (mode == 10)
+		ret = vg_sequence(p, blob, len, sgs, nsg, "TX");
+	else
+		ret = 1; /* modes 0-4 take the legacy open/close path below */
+	if (mode >= 6)
+		goto out_buf;
+
+	ret = vg_graph_open(p, oob, phys, handle, blob, len);
 	if (ret) {
 		dev_err(p->dev, "voice-graph-probe: graph open transport failed: %d\n", ret);
 		goto out_map;
@@ -432,17 +632,7 @@ static int __init vg_init(void)
 	else
 		dev_info(p->dev, "voice-graph-probe: OPEN REJECTED status %#x\n", status);
 
-	/* The sub-graphs to close: the one opened, or all of the graph's. */
-	if (mode == 2) {
-		nsg = 1;
-		sgs[0] = vg_sg_id[sg];
-	} else {
-		nsg = VG_NUM_SG;
-		for (i = 0; i < nsg; i++)
-			sgs[i] = vg_sg_id[i];
-	}
-
-	ret = vg_graph_close(p, mode != 3, phys, handle, buf, sgs, nsg);
+	ret = vg_graph_close(p, oob, phys, handle, buf, sgs, nsg);
 	if (ret) {
 		dev_err(p->dev, "voice-graph-probe: graph close transport failed: %d\n", ret);
 		goto out_map;
@@ -450,7 +640,7 @@ static int __init vg_init(void)
 	status = vg_graph_status(p, APM_CMD_GRAPH_CLOSE, "close");
 	dev_info(p->dev, "voice-graph-probe: CLOSE status %#x\n", status);
 
-	if (mode != 3) {
+	if (oob) {
 		ret = vg_unmap(p, handle);
 		if (ret)
 			dev_err(p->dev, "voice-graph-probe: unmap transport failed: %d\n", ret);
@@ -462,7 +652,7 @@ static int __init vg_init(void)
 	ret = 0;
 
 out_map:
-	if (mode != 3 && handle)
+	if (oob && handle)
 		vg_unmap(p, handle);
 out_buf:
 	if (buf)
