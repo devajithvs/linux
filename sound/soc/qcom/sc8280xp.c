@@ -21,7 +21,71 @@ struct sc8280xp_snd_data {
 	struct snd_soc_jack jack;
 	struct snd_soc_jack dp_jack[8];
 	bool jack_setup;
+	bool voice_capture_power;
 };
+
+/*
+ * Hold the codec-DMA TX capture route powered while the voice graph runs.
+ *
+ * The ADSP's codec-DMA TX source reads the WCD937x over SoundWire through the
+ * LPASS TX macro; DAPM powers that route only when a capture stream is
+ * active, and the voice-graph daemon drives the ADSP directly with no ASoC
+ * stream (F0674: the TX graph opens, configures and prepares, GRAPH_START is
+ * AR_EFAILED, and every route widget stays Off).  Force the route's supplies
+ * on and sync DAPM; writing 0 releases them.  A pin missing on another card
+ * is warned and skipped.
+ */
+static int sc8280xp_voice_capture_power_get(struct snd_kcontrol *kcontrol,
+					    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	ucontrol->value.integer.value[0] = data->voice_capture_power;
+
+	return 0;
+}
+
+static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
+					    struct snd_ctl_elem_value *ucontrol)
+{
+	static const char * const pins[] = {
+		"TX_MCLK", "TX_SWR_CLK", "MIC BIAS1", "ADC1",
+	};
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+	bool on = ucontrol->value.integer.value[0];
+	int i, ret = 0;
+
+	if (on == data->voice_capture_power)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(pins); i++) {
+		if (on)
+			ret = snd_soc_dapm_force_enable_pin(&card->dapm, pins[i]);
+		else
+			ret = snd_soc_dapm_disable_pin(&card->dapm, pins[i]);
+		if (ret)
+			dev_warn(card->dev, "voice capture pin %s: %d\n",
+				 pins[i], ret);
+	}
+	snd_soc_dapm_sync(&card->dapm);
+	data->voice_capture_power = on;
+
+	return 1;
+}
+
+static const struct snd_kcontrol_new sc8280xp_voice_capture_controls[] = {
+	SOC_SINGLE_EXT("Voice Capture Power", SND_SOC_NOPM, 0, 1, 0,
+		       sc8280xp_voice_capture_power_get,
+		       sc8280xp_voice_capture_power_put),
+};
+
+static int sc8280xp_late_probe(struct snd_soc_card *card)
+{
+	return snd_soc_add_card_controls(card, sc8280xp_voice_capture_controls,
+					 ARRAY_SIZE(sc8280xp_voice_capture_controls));
+}
 
 static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -177,6 +241,7 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = of_device_get_match_data(dev);
+	card->late_probe = sc8280xp_late_probe;
 	sc8280xp_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
