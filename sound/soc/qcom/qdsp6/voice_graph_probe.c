@@ -29,10 +29,13 @@
  * mode=10 the same sequence for the TX graph only
  * mode=11 out of band, the RX+TX union open + close, with F0670's fix: the
  *         map address carries the q6apm-dais SID word (address | sid << 32)
- * mode=12 out of band, the full RX open, then the stock cal as OOB SET_CFG
- *         (IID 4 VCPM entries filtered; AR_EBADPARAM 0x2), then close
+ * mode=12 out of band, the full RX open (graph=0) or TX open (graph=1),
+ *         then the stock cal as OOB SET_CFG (IID 4 VCPM entries filtered;
+ *         AR_EBADPARAM 0x2), then close
+ * mode=13 out of band, RX then TX as two graphs in stock order: each opens,
+ *         takes the filtered stock cal, PREPARE, START, STOP, CLOSE
  *
- * Modes 0-5 and 11-12 send out of band; F0670's SID fix is what makes the
+ * Modes 0-5 and 11-13 send out of band; F0670's SID fix is what makes the
  * ADSP's first read translate.  Modes 6-10 are in band.  Calibration is the stock VCCD
  * default-CKV parameter list (scripts/audioreach_voice_cal.py); GSL's own
  * transport for it is shared memory, which is why it is converted to
@@ -89,11 +92,15 @@
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence, 11=OOB RX+TX union, 12=OOB RX full open+cal");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence, 11=OOB RX+TX union, 12=OOB full open+cal, 13=OOB RX+TX open+cal+prepare+start+stop+close");
 
 static int sg;
 module_param(sg, int, 0444);
 MODULE_PARM_DESC(sg, "sub-graph index for mode=2");
+
+static int graph;
+module_param(graph, int, 0444);
+MODULE_PARM_DESC(graph, "mode=12 graph: 0=RX (default), 1=TX");
 
 struct vg_probe {
 	struct device *dev;
@@ -296,6 +303,44 @@ static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
 	if (ret)
 		return ret;
 
+	status = vg_graph_status(p, opcode, what);
+	dev_info(p->dev, "voice-graph-probe: %s status %#x\n", what, status);
+	return status;
+}
+
+/* PREPARE/START/STOP/CLOSE body in the mapped buffer, commanded OOB.  The
+ * body is the same apm_module_param_data_t + sub-graph list the in-band path
+ * sends; only the transport differs (F0670's SID map makes it translate).
+ * buf is the graph's mapped payload and has been read by the open already.
+ */
+static int vg_oob_sg_cmd(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
+			 u32 handle, u32 opcode, u32 token,
+			 const u32 *sgs, int n, const char *what)
+{
+	u32 plen = 4 * (1 + n);
+	u32 total = 16 + plen; /* apm_module_param_data + sub-graph list */
+	struct vg_cmd_hdr hdr = {
+		.lsw = lower_32_bits(map_addr),
+		.msw = upper_32_bits(map_addr),
+		.handle = handle,
+		.size = total,
+	};
+	u32 *w = (u32 *)buf;
+	int ret, status;
+
+	if (total > VG_BUF_SIZE)
+		return -EINVAL;
+
+	w[0] = APM_MODULE_INSTANCE_ID;
+	w[1] = APM_PARAM_ID_SUB_GRAPH_LIST;
+	w[2] = plen;
+	w[3] = 0;
+	w[4] = n;
+	memcpy(&w[5], sgs, n * sizeof(u32));
+
+	ret = vg_send(p, opcode, token, &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
 	status = vg_graph_status(p, opcode, what);
 	dev_info(p->dev, "voice-graph-probe: %s status %#x\n", what, status);
 	return status;
@@ -587,6 +632,88 @@ close:
 	return ret ? ret : 0;
 }
 
+/* One graph, the stock call's own order: open, cal, prepare, start, stop,
+ * close.  Every APM status is logged; a transport failure aborts the graph.
+ */
+static int vg_oob_graph_sequence(struct vg_probe *p, u8 *buf,
+				 dma_addr_t map_addr, u32 handle,
+				 const u8 *blob, u32 len,
+				 const u32 *sgs, int n, const char *label)
+{
+	int ret, status;
+
+	dev_info(p->dev, "voice-graph-probe: %s: OOB open %u B at %#llx "
+		 "handle %#x, then cal, prepare, start, stop (%d sgs)\n",
+		 label, len, (unsigned long long)map_addr, handle, n);
+	memcpy(buf, blob, len);
+	ret = vg_graph_open(p, true, map_addr, handle, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
+			label, ret);
+		return ret;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x, "
+			 "no cal/prepare/start\n", label, status);
+		goto close;
+	}
+	dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+
+	ret = vg_cal_send_oob(p, buf, map_addr, handle, sgs, n);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s cal transport failed: %d\n",
+			label, ret);
+		goto close;
+	}
+
+	status = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_PREPARE,
+			       0x104, sgs, n, "prepare");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: %s PREPARE status %#x, "
+			 "no start\n", label, status);
+		goto close;
+	}
+
+	status = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_START,
+			       0x108, sgs, n, "start");
+	if (status == 0) {
+		dev_info(p->dev, "voice-graph-probe: %s GRAPH STARTED status 0\n",
+			 label);
+		vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_STOP,
+			      0x109, sgs, n, "stop");
+	} else {
+		dev_info(p->dev, "voice-graph-probe: %s START status %#x\n",
+			 label, status);
+	}
+
+close:
+	ret = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_CLOSE,
+			    0x103, sgs, n, "close");
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
+			label, ret);
+	return ret;
+}
+
+/* Modes 12/13 share one map: after a graph closes the region is free, so the
+ * next graph's payload is copied into the same buffer (stock opens RX then TX
+ * as two graphs, call-path.md section 1).
+ */
+static int vg_oob_both_sequences(struct vg_probe *p, u8 *buf,
+				 dma_addr_t map_addr, u32 handle)
+{
+	int ret;
+
+	ret = vg_oob_graph_sequence(p, buf, map_addr, handle, vg_open_spf,
+				    VG_OPEN_LEN, vg_sg_id, VG_NUM_SG, "RX");
+	if (ret)
+		return ret;
+	return vg_oob_graph_sequence(p, buf, map_addr, handle, vg_tx_open_spf,
+				     VG_TX_OPEN_LEN, vg_tx_sg_id, VG_TX_NUM_SG,
+				     "TX");
+}
+
 static int vg_sequence(struct vg_probe *p, const u8 *blob, u32 len,
 		       const u32 *sgs, int n, const char *label)
 {
@@ -673,9 +800,11 @@ static int __init vg_init(void)
 	bool oob;
 	int nsg, i, ret, status;
 
-	if (mode < 0 || mode > 12)
+	if (mode < 0 || mode > 13)
 		return -EINVAL;
 	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
+		return -EINVAL;
+	if (mode == 12 && (graph < 0 || graph > 1))
 		return -EINVAL;
 
 	gprdev = bus_find_device_by_name(&aprbus, NULL, "gprsvc:service:2:1");
@@ -761,6 +890,20 @@ static int __init vg_init(void)
 		sgs = vg_rxtx_sg_id;
 		break;
 	case 12:
+		if (graph == 1) {
+			blob = vg_tx_open_spf;
+			len = VG_TX_OPEN_LEN;
+			nsg = VG_TX_NUM_SG;
+			sgs = vg_tx_sg_id;
+		} else {
+			blob = vg_open_spf;
+			len = VG_OPEN_LEN;
+			nsg = VG_NUM_SG;
+			sgs = vg_sg_id;
+		}
+		break;
+	case 13:
+		/* RX first for the map line; both graphs run in the dispatch. */
 		blob = vg_open_spf;
 		len = VG_OPEN_LEN;
 		nsg = VG_NUM_SG;
@@ -775,7 +918,7 @@ static int __init vg_init(void)
 		break;
 	}
 
-	oob = (mode <= 5 && mode != 3) || mode == 11 || mode == 12;
+	oob = (mode <= 5 && mode != 3) || mode == 11 || mode == 12 || mode == 13;
 	if (oob) {
 		np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-dais");
 		if (!np) {
@@ -853,7 +996,9 @@ static int __init vg_init(void)
 				       sgs, nsg, "RX+TX OOB");
 	else if (mode == 12)
 		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
-					  sgs, nsg, "RX OOB");
+					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
+	else if (mode == 13)
+		ret = vg_oob_both_sequences(p, buf, map_addr, handle);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
 	if (mode >= 6)
