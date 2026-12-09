@@ -100,6 +100,14 @@
 #define APM_SVC_ID				1
 #define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
+/* One coherent allocation, one map handle: TX graph slot at +0, RX graph
+ * slot at +8 K (the addresses every accepted open has used), and the VCPM
+ * tables after them.  The APM map is per client token and a second region
+ * was never read (F0671, step 83), so every OOB header addresses an offset
+ * under this one handle.
+ */
+#define VG_VCPM_BASE				(2 * VG_BUF_SIZE)
+#define VG_MAP_SIZE				65536
 /*
  * In-band per-packet ceiling.  The GLINK TX FIFO is SZ_16K and qcom_glink_tx()
  * rejects hlen + dlen >= tx_pipe->length, but packet_router_send_svc_pkt() uses
@@ -1006,11 +1014,6 @@ struct vg_daemon {
 	dma_addr_t map_addr;
 	u32 handle;
 	size_t map_size;
-	u8 *vcpm_buf;
-	dma_addr_t vcpm_phys;
-	dma_addr_t vcpm_addr;
-	u32 vcpm_handle;
-	size_t vcpm_size;
 	u32 rx_vcpm_reg, tx_vcpm_reg;
 	struct clk *clk;
 	struct mutex lock;
@@ -1065,7 +1068,8 @@ static int vg_daemon_register_vcpm(bool rx)
 
 	*reg = 0;
 	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
-		size_t slot = vg_vcpm_slot(i);
+		size_t off = VG_VCPM_BASE + vg_vcpm_slot(i);
+		dma_addr_t addr = vgd.map_addr + off;
 		u32 len = vg_vcpm_sg[i].len;
 		bool wanted = false;
 
@@ -1074,10 +1078,12 @@ static int vg_daemon_register_vcpm(bool rx)
 				wanted = true;
 		if (!wanted)
 			continue;
-		memcpy(vgd.vcpm_buf + slot, vg_vcpm_sg[i].data, len);
-		ret = vg_daemon_cfg_cmd(p, APM_CMD_REGISTER_CFG,
-					vgd.vcpm_addr + slot, vgd.vcpm_handle,
-					len, "VCPM register");
+		memcpy(vgd.buf + off, vg_vcpm_sg[i].data, len);
+		dev_info(p->dev, "voice-graph: VCPM register sg %#010x off +%zu "
+			 "addr %#llx len %u\n", vg_vcpm_sg[i].sg_id, off,
+			 (unsigned long long)addr, len);
+		ret = vg_daemon_cfg_cmd(p, APM_CMD_REGISTER_CFG, addr,
+					vgd.handle, len, "VCPM register");
 		if (ret)
 			return ret;
 		*reg |= BIT(i);
@@ -1095,8 +1101,8 @@ static void vg_daemon_deregister_vcpm(bool rx)
 		if (!(*reg & BIT(i)))
 			continue;
 		vg_daemon_cfg_cmd(p, APM_CMD_DEREGISTER_CFG,
-				  vgd.vcpm_addr + vg_vcpm_slot(i),
-				  vgd.vcpm_handle, vg_vcpm_sg[i].len,
+				  vgd.map_addr + VG_VCPM_BASE + vg_vcpm_slot(i),
+				  vgd.handle, vg_vcpm_sg[i].len,
 				  "VCPM deregister");
 	}
 	*reg = 0;
@@ -1314,6 +1320,8 @@ static int vg_daemon_init(void)
 	struct device_node *np;
 	int sid, ret;
 
+	BUILD_BUG_ON(VG_VCPM_BASE + VG_VCPM_TOTAL > VG_MAP_SIZE);
+
 	vgd.gprdev = bus_find_device_by_name(&aprbus, NULL, "gprsvc:service:2:1");
 	if (!vgd.gprdev) {
 		pr_err("voice-graph: q6apm GPR device not found\n");
@@ -1353,7 +1361,7 @@ static int vg_daemon_init(void)
 		ret = -ENODEV;
 		goto err_p2;
 	}
-	vgd.map_size = 2 * VG_BUF_SIZE;
+	vgd.map_size = VG_MAP_SIZE;
 	vgd.buf = dma_alloc_coherent(&vgd.dai->dev, vgd.map_size, &vgd.phys,
 				     GFP_KERNEL);
 	if (!vgd.buf) {
@@ -1368,28 +1376,12 @@ static int vg_daemon_init(void)
 	if (ret)
 		goto err_buf;
 
-	/* The VCPM tables live in a separate map: the two 8 K graph slots stay
-	 * the addresses every accepted open has used. */
-	vgd.vcpm_size = ALIGN(VG_VCPM_TOTAL, 4096);
-	vgd.vcpm_buf = dma_alloc_coherent(&vgd.dai->dev, vgd.vcpm_size,
-					  &vgd.vcpm_phys, GFP_KERNEL);
-	if (!vgd.vcpm_buf) {
-		ret = -ENOMEM;
-		goto err_map;
-	}
-	vgd.vcpm_addr = (u64)vgd.vcpm_phys;
-	if (sid >= 0)
-		vgd.vcpm_addr |= (u64)sid << 32;
-	ret = vg_map(vgd.p, vgd.vcpm_addr, vgd.vcpm_size, &vgd.vcpm_handle);
-	if (ret)
-		goto err_vcpm_buf;
-
 	np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-lpass-dais");
 	vgd.bedai = np ? of_find_device_by_node(np) : NULL;
 	of_node_put(np);
 	if (!vgd.bedai) {
 		ret = -ENODEV;
-		goto err_vcpm_buf;
+		goto err_map;
 	}
 	vgd.clk = clk_get(&vgd.bedai->dev, "sec-mi2s-ibit");
 	if (IS_ERR(vgd.clk)) {
@@ -1407,11 +1399,14 @@ static int vg_daemon_init(void)
 	}
 	debugfs_create_file("control", 0600, vgd_dir, NULL, &vg_daemon_fops);
 
-	dev_info(vgd.p->dev, "voice-graph: daemon ready: map %#llx size %zu "
-		 "sid %d, vcpm map %#llx size %zu, control "
+	dev_info(vgd.p->dev, "voice-graph: daemon ready: one map base %#llx size %zu "
+		 "handle %#x sid %d; TX slot +0 %#llx, RX slot +%d %#llx, "
+		 "tables +%d (%d SGs, %lu B), control "
 		 "/sys/kernel/debug/voice_graph_probe/control\n",
-		 (unsigned long long)vgd.map_addr, vgd.map_size, sid,
-		 (unsigned long long)vgd.vcpm_addr, vgd.vcpm_size);
+		 (unsigned long long)vgd.map_addr, vgd.map_size, vgd.handle, sid,
+		 (unsigned long long)vgd.map_addr, VG_BUF_SIZE,
+		 (unsigned long long)(vgd.map_addr + VG_BUF_SIZE), VG_VCPM_BASE,
+		 VG_VCPM_NUM_SG, VG_VCPM_TOTAL);
 	return 0;
 
 err_clk:
@@ -1421,15 +1416,6 @@ err_bedai:
 	if (vgd.bedai)
 		put_device(&vgd.bedai->dev);
 	vgd.bedai = NULL;
-err_vcpm_buf:
-	if (vgd.vcpm_handle) {
-		vg_unmap(vgd.p, vgd.vcpm_handle);
-		vgd.vcpm_handle = 0;
-	}
-	if (vgd.vcpm_buf)
-		dma_free_coherent(&vgd.dai->dev, vgd.vcpm_size, vgd.vcpm_buf,
-				  vgd.vcpm_phys);
-	vgd.vcpm_buf = NULL;
 err_map:
 	if (vgd.handle)
 		vg_unmap(vgd.p, vgd.handle);
@@ -1475,16 +1461,6 @@ static void vg_daemon_exit(void)
 		dev_info(vgd.p->dev, "voice-graph: daemon unmap status %#x\n",
 			 status);
 	}
-	if (vgd.vcpm_handle && vgd.p) {
-		vg_unmap(vgd.p, vgd.vcpm_handle);
-		status = vg_graph_status(vgd.p, APM_CMD_SHARED_MEM_UNMAP_REGIONS,
-					"daemon vcpm unmap");
-		dev_info(vgd.p->dev, "voice-graph: daemon vcpm unmap status %#x\n",
-			 status);
-	}
-	if (vgd.vcpm_buf)
-		dma_free_coherent(&vgd.dai->dev, vgd.vcpm_size, vgd.vcpm_buf,
-				  vgd.vcpm_phys);
 	if (vgd.buf)
 		dma_free_coherent(&vgd.dai->dev, vgd.map_size, vgd.buf, vgd.phys);
 	if (vgd.clk)
