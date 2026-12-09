@@ -1152,12 +1152,16 @@ static int vg_daemon_start(u32 vsid)
 	u8 *rx_buf = vgd.buf;
 	dma_addr_t rx_map = vgd.map_addr;
 	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
-	const u32 cdma_cfg[3] = { 1, 4, 0x4 };
-	/* The endpoint media format mainline's DAI prepare sends
-	 * (audioreach_i2s_set_media_format / audioreach_codec_dma_set_media_format):
-	 * 48 kHz, 32-bit, 2 channels, FIXED_POINT, frame size factor 1.  The
-	 * daemon sent only the interface config, so the endpoint had no frame
-	 * geometry to start with.
+	/* Stock's handset-mic device profile (resourcemanager.xml
+	 * PAL_DEVICE_IN_HANDSET_MIC): 48 kHz, 2 channels, 24-bit, and the
+	 * ACDB codec-DMA tagged cal keys the active-channel mask on the
+	 * channel count (2 ch -> 0x6; F0664 section 6).  The 0x4 mask and
+	 * 32-bit format were the I2S values; the TX endpoint is not I2S.
+	 */
+	const u32 cdma_cfg[3] = { 1, 4, 0x6 };
+	const u32 ep_mf_tx[3] = { 48000, (2 << 16) | 24, 1 };
+	/* RX I2S media format, mainline's DAI prepare values:
+	 * 48 kHz, 32-bit, 2 channels, FIXED_POINT, frame size factor 1.
 	 */
 	const u32 ep_mf[3] = { 48000, (2 << 16) | 32, 1 };
 	const u32 ep_fs[1] = { 1 };
@@ -1199,7 +1203,7 @@ static int vg_daemon_start(u32 vsid)
 	}
 	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
 				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_HW_EP_MF_CFG, ep_mf, 3,
+				 PARAM_ID_HW_EP_MF_CFG, ep_mf_tx, 3,
 				 "daemon TX hw-ep mf");
 	if (ret) {
 		ret = -EIO;
