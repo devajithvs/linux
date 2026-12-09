@@ -1016,6 +1016,7 @@ struct vg_daemon {
 	dma_addr_t map_addr;
 	u32 handle;
 	size_t map_size;
+	int sid;
 	u32 rx_vcpm_reg, tx_vcpm_reg;
 	struct clk *clk;
 	struct mutex lock;
@@ -1110,26 +1111,74 @@ static void vg_daemon_deregister_vcpm(bool rx)
 	*reg = 0;
 }
 
+/* The map is per session: stock's two hostless PCMs map at start and unmap
+ * at the end of the call.  A failed unmap (an outstanding graph open, F0673's
+ * 0xa) keeps the handle so the next start can retry; the module exit always
+ * tries again.
+ */
+static int vg_daemon_map_locked(void)
+{
+	int ret;
+
+	if (vgd.handle)
+		return 0;
+	ret = vg_map(vgd.p, vgd.map_addr, vgd.map_size, &vgd.handle);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon map failed: %d\n", ret);
+		return ret;
+	}
+	return 0;
+}
+
+static int vg_daemon_unmap_locked(void)
+{
+	int ret, status;
+
+	if (!vgd.handle || !vgd.p)
+		return 0;
+	ret = vg_unmap(vgd.p, vgd.handle);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon unmap transport failed: %d\n",
+			ret);
+		return ret;
+	}
+	status = vg_graph_status(vgd.p, APM_CMD_SHARED_MEM_UNMAP_REGIONS,
+				 "daemon unmap");
+	dev_info(vgd.p->dev, "voice-graph: daemon unmap status %#x\n", status);
+	if (!status)
+		vgd.handle = 0;
+	return status;
+}
+
+/* A TX failure stops and closes only the TX graph.  RX and the MI2S clock
+ * stay up, so the owner still hears the far end (stock's call path keeps the
+ * downlink when the uplink fails).
+ */
+static void vg_daemon_cleanup_tx_locked(void)
+{
+	if (!vgd.tx_open)
+		return;
+	vg_oob_sg_cmd(vgd.p2, vgd.buf + VG_BUF_SIZE,
+		      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
+		      APM_CMD_GRAPH_STOP, 0x10c, vg_tx_sg_id,
+		      VG_TX_NUM_SG, "daemon TX stop");
+	vg_daemon_deregister_vcpm(false);
+	vg_oob_sg_cmd(vgd.p2, vgd.buf + VG_BUF_SIZE,
+		      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
+		      APM_CMD_GRAPH_CLOSE, 0x10d, vg_tx_sg_id,
+		      VG_TX_NUM_SG, "daemon TX close");
+	vgd.tx_open = false;
+}
+
 static void vg_daemon_cleanup_locked(void)
 {
-	if (vgd.tx_open) {
-		vg_oob_sg_cmd(vgd.p2, vgd.buf, vgd.map_addr, vgd.handle,
-			      APM_CMD_GRAPH_STOP, 0x10c, vg_tx_sg_id,
-			      VG_TX_NUM_SG, "daemon TX stop");
-		vg_daemon_deregister_vcpm(false);
-		vg_oob_sg_cmd(vgd.p2, vgd.buf, vgd.map_addr, vgd.handle,
-			      APM_CMD_GRAPH_CLOSE, 0x10d, vg_tx_sg_id,
-			      VG_TX_NUM_SG, "daemon TX close");
-		vgd.tx_open = false;
-	}
+	vg_daemon_cleanup_tx_locked();
 	if (vgd.rx_open) {
-		vg_oob_sg_cmd(vgd.p, vgd.buf + VG_BUF_SIZE,
-			      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
+		vg_oob_sg_cmd(vgd.p, vgd.buf, vgd.map_addr, vgd.handle,
 			      APM_CMD_GRAPH_STOP, 0x10e, vg_sg_id,
 			      VG_NUM_SG, "daemon RX stop");
 		vg_daemon_deregister_vcpm(true);
-		vg_oob_sg_cmd(vgd.p, vgd.buf + VG_BUF_SIZE,
-			      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
+		vg_oob_sg_cmd(vgd.p, vgd.buf, vgd.map_addr, vgd.handle,
 			      APM_CMD_GRAPH_CLOSE, 0x10f, vg_sg_id,
 			      VG_NUM_SG, "daemon RX close");
 		vgd.rx_open = false;
@@ -1139,18 +1188,25 @@ static void vg_daemon_cleanup_locked(void)
 		vgd.voted = false;
 		dev_info(vgd.p->dev, "voice-graph: SEC_MI2S_IBIT released\n");
 	}
+	vg_daemon_unmap_locked();
 }
 
 static int vg_daemon_start(u32 vsid)
 {
-	/* Step 87 (2): TX opens first, at the +8K slot the accepted RX open
-	 * has always used; RX then opens at the map base.  Only the slot
-	 * binding and the order of the two graphs change.
+	/* Stock's order (docs/plans/call-audio.md section 3 item 8, F0673):
+	 * RX opens at the map base, takes the VSID and its I2S endpoint
+	 * records, registers its VCPM tables, votes the MI2S clock and starts;
+	 * TX then opens at +8K and runs the same sequence on the codec-DMA
+	 * source.  A TX failure stops and closes TX alone, so RX stays started
+	 * and the owner still hears the far end.
+	 *
+	 * vg_send waits at most VG_TIMEOUT (15 s) for every APM reply, so the
+	 * TX open the APM does not answer (F0673) cannot hang the daemon.
 	 */
-	u8 *tx_buf = vgd.buf + VG_BUF_SIZE;
-	dma_addr_t tx_map = vgd.map_addr + VG_BUF_SIZE;
 	u8 *rx_buf = vgd.buf;
-	dma_addr_t rx_map = vgd.map_addr;
+	dma_addr_t rx_map;
+	u8 *tx_buf = vgd.buf + VG_BUF_SIZE;
+	dma_addr_t tx_map;
 	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
 	/* The TX codec-DMA endpoint as the working WCD capture on this phone
 	 * uses it: the machine driver's fixup pins TX_CODEC_DMA_TX_3 to
@@ -1176,80 +1232,27 @@ static int vg_daemon_start(u32 vsid)
 		goto out;
 	}
 
-	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
-	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
-			    VG_TX_OPEN_LEN);
+	ret = vg_daemon_map_locked();
 	if (ret)
 		goto out;
-	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
-	if (status) {
-		ret = -EIO;
-		goto out;
-	}
-	vgd.tx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+	rx_map = vgd.map_addr;
+	tx_map = vgd.map_addr + VG_BUF_SIZE;
 
-	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_CODEC_DMA_INTF_CFG, cdma_cfg, 3,
-				 "daemon TX codec-DMA intf cfg");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_HW_EP_MF_CFG, ep_mf_tx, 3,
-				 "daemon TX hw-ep mf");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR, ep_fs, 1,
-				 "daemon TX frame size factor");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_daemon_register_vcpm(false);
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
-			       APM_CMD_GRAPH_PREPARE, 0x10a, vg_tx_sg_id,
-			       VG_TX_NUM_SG, "daemon TX prepare");
-	if (status) {
-		ret = -EIO;
-		goto fail;
-	}
-	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
-			       APM_CMD_GRAPH_START, 0x10b, vg_tx_sg_id,
-			       VG_TX_NUM_SG, "daemon TX start");
-	if (status) {
-		dev_info(vgd.p->dev, "voice-graph: TX START status %#x\n", status);
-		ret = -EIO;
-		goto fail;
-	}
-	dev_info(vgd.p->dev, "voice-graph: TX GRAPH STARTED status 0\n");
-
-	/* RX second: the same open at the map base, then its own sequence. */
+	/* ---- RX: stock's first graph ---- */
 	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
 	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
 			    VG_OPEN_LEN);
-	if (ret)
-		goto fail;
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX open transport failed: %d\n",
+			ret);
+		goto fail_rx;
+	}
 	status = vg_graph_status(vgd.p, APM_CMD_GRAPH_OPEN, "daemon RX open");
 	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX open APM status %#x\n",
+			status);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	vgd.rx_open = true;
 	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
@@ -1257,42 +1260,58 @@ static int vg_daemon_start(u32 vsid)
 
 	ret = vg_vcpm_config_oob(vgd.p, rx_buf, rx_map, vgd.handle, vsid, false);
 	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX vcpm cfg failed: %d\n",
+			ret);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
 				 MODULE_IID_I2S_SINK, PARAM_ID_I2S_INTF_CFG,
 				 i2s_cfg, 3, "daemon RX I2S intf cfg");
 	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX I2S intf cfg failed: %d\n",
+			ret);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
 				 MODULE_IID_I2S_SINK, PARAM_ID_HW_EP_MF_CFG,
 				 ep_mf, 3, "daemon RX I2S hw-ep mf");
 	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX I2S hw-ep mf failed: %d\n",
+			ret);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
 				 MODULE_IID_I2S_SINK,
 				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
 				 ep_fs, 1, "daemon RX I2S frame size factor");
 	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX I2S frame size factor failed: %d\n",
+			ret);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	ret = vg_daemon_register_vcpm(true);
 	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX VCPM register failed: %d\n",
+			ret);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	ret = clk_set_rate(vgd.clk, 48000 * 2 * 32);
-	if (ret)
-		goto fail;
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX clk_set_rate failed: %d\n",
+			ret);
+		goto fail_rx;
+	}
 	ret = clk_prepare_enable(vgd.clk);
-	if (ret)
-		goto fail;
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX clk_prepare_enable failed: %d\n",
+			ret);
+		goto fail_rx;
+	}
 	vgd.voted = true;
 	dev_info(vgd.p->dev, "voice-graph: SEC_MI2S_IBIT 3072000 Hz voted\n");
 
@@ -1300,22 +1319,114 @@ static int vg_daemon_start(u32 vsid)
 			       APM_CMD_GRAPH_PREPARE, 0x104, vg_sg_id,
 			       VG_NUM_SG, "daemon RX prepare");
 	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX prepare APM status %#x\n",
+			status);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	status = vg_oob_sg_cmd(vgd.p, rx_buf, rx_map, vgd.handle,
 			       APM_CMD_GRAPH_START, 0x108, vg_sg_id,
 			       VG_NUM_SG, "daemon RX start");
 	if (status) {
-		dev_info(vgd.p->dev, "voice-graph: RX START status %#x\n", status);
+		dev_err(vgd.p->dev, "voice-graph: daemon RX start APM status %#x\n",
+			status);
 		ret = -EIO;
-		goto fail;
+		goto fail_rx;
 	}
 	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
+
+	/* ---- TX: only after RX started; a failure here keeps RX ---- */
+	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
+			    VG_TX_OPEN_LEN);
+	if (ret) {
+		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed: %d; RX left running\n",
+			ret);
+		goto fail_tx;
+	}
+	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
+	if (status) {
+		dev_err(vgd.p2->dev, "voice-graph: daemon TX open APM status %#x; RX left running\n",
+			status);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	vgd.tx_open = true;
+	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+
+	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg (VSID + channel) failed: %d\n",
+			ret);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_CODEC_DMA_INTF_CFG, cdma_cfg, 3,
+				 "daemon TX codec-DMA intf cfg");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX codec-DMA intf cfg failed: %d\n",
+			ret);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_MF_CFG, ep_mf_tx, 3,
+				 "daemon TX hw-ep mf");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX hw-ep mf failed: %d\n",
+			ret);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR, ep_fs, 1,
+				 "daemon TX frame size factor");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX frame size factor failed: %d\n",
+			ret);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	ret = vg_daemon_register_vcpm(false);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX VCPM register failed: %d\n",
+			ret);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
+			       APM_CMD_GRAPH_PREPARE, 0x10a, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX prepare");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX prepare APM status %#x; RX left running\n",
+			status);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
+			       APM_CMD_GRAPH_START, 0x10b, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX start");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX start APM status %#x; RX left running\n",
+			status);
+		ret = -EIO;
+		goto fail_tx;
+	}
+	dev_info(vgd.p->dev, "voice-graph: TX GRAPH STARTED status 0\n");
 	ret = 0;
 	goto out;
 
-fail:
+fail_tx:
+	vg_daemon_cleanup_tx_locked();
+	dev_err(vgd.p->dev, "voice-graph: TX failed; RX stays STARTED so the far end is still audible\n");
+	goto out;
+
+fail_rx:
+	dev_err(vgd.p->dev, "voice-graph: RX failed; tearing down\n");
 	vg_daemon_cleanup_locked();
 out:
 	mutex_unlock(&vgd.lock);
@@ -1420,19 +1531,20 @@ static int vg_daemon_init(void)
 		goto err_dai;
 	}
 	sid = vg_dai_sid(&vgd.dai->dev);
+	vgd.sid = sid;
 	vgd.map_addr = (u64)vgd.phys;
 	if (sid >= 0)
 		vgd.map_addr |= (u64)sid << 32;
-	ret = vg_map(vgd.p, vgd.map_addr, vgd.map_size, &vgd.handle);
-	if (ret)
-		goto err_buf;
+	/* The map is made per call in vg_daemon_start() and released by
+	 * vg_daemon_cleanup_locked(), like stock's per-session hostless PCMs.
+	 */
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-lpass-dais");
 	vgd.bedai = np ? of_find_device_by_node(np) : NULL;
 	of_node_put(np);
 	if (!vgd.bedai) {
 		ret = -ENODEV;
-		goto err_map;
+		goto err_buf;
 	}
 	vgd.clk = clk_get(&vgd.bedai->dev, "sec-mi2s-ibit");
 	if (IS_ERR(vgd.clk)) {
@@ -1450,11 +1562,11 @@ static int vg_daemon_init(void)
 	}
 	debugfs_create_file("control", 0600, vgd_dir, NULL, &vg_daemon_fops);
 
-	dev_info(vgd.p->dev, "voice-graph: daemon ready: one map base %#llx size %zu "
-		 "handle %#x sid %d; TX slot +0 %#llx, RX slot +%d %#llx, "
-		 "tables +%d (%d SGs, %lu B), control "
+	dev_info(vgd.p->dev, "voice-graph: daemon ready: map base %#llx size %zu "
+		 "sid %d; RX slot +0 %#llx, TX slot +%d %#llx, tables +%d "
+		 "(%d SGs, %lu B); map/unmap per start/stop; control "
 		 "/sys/kernel/debug/voice_graph_probe/control\n",
-		 (unsigned long long)vgd.map_addr, vgd.map_size, vgd.handle, sid,
+		 (unsigned long long)vgd.map_addr, vgd.map_size, sid,
 		 (unsigned long long)vgd.map_addr, VG_BUF_SIZE,
 		 (unsigned long long)(vgd.map_addr + VG_BUF_SIZE), VG_VCPM_BASE,
 		 VG_VCPM_NUM_SG, VG_VCPM_TOTAL);
@@ -1467,10 +1579,6 @@ err_bedai:
 	if (vgd.bedai)
 		put_device(&vgd.bedai->dev);
 	vgd.bedai = NULL;
-err_map:
-	if (vgd.handle)
-		vg_unmap(vgd.p, vgd.handle);
-	vgd.handle = 0;
 err_buf:
 	dma_free_coherent(&vgd.dai->dev, vgd.map_size, vgd.buf, vgd.phys);
 	vgd.buf = NULL;
