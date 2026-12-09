@@ -86,6 +86,10 @@
 #define VCPM_PARAM_ID_VSID			0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
 #define VOICEMMODE1				0x11c05000
+#define PARAM_ID_I2S_INTF_CFG			0x08001019
+#define PARAM_ID_CODEC_DMA_INTF_CFG		0x08001063
+#define MODULE_IID_I2S_SINK			0x4023
+#define MODULE_IID_CODEC_DMA_SOURCE		0x43af
 #define APM_SVC_ID				1
 #define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
@@ -693,6 +697,42 @@ static int vg_vcpm_config_oob(struct vg_probe *p, u8 *buf,
 	return status;
 }
 
+/* The endpoint's tagged cal (F0664 section 6): AGM's prepare sends the
+ * hardware endpoint's interface configuration; an endpoint with no intf has
+ * nothing to start.  One apm_module_param_data record in the graph's own
+ * mapped slot, 8-byte padded.
+ */
+static int vg_ep_intf_cfg_oob(struct vg_probe *p, u8 *buf,
+			      dma_addr_t map_addr, u32 handle,
+			      u32 iid, u32 pid, const u32 *val, u32 nwords,
+			      const char *what)
+{
+	u32 psize = nwords * 4;
+	u32 total = ALIGN(16 + psize, 8);
+	struct vg_cmd_hdr hdr = {
+		.lsw = lower_32_bits(map_addr),
+		.msw = upper_32_bits(map_addr),
+		.handle = handle,
+		.size = total,
+	};
+	u32 *w = (u32 *)buf;
+	int ret, status;
+
+	w[0] = iid;
+	w[1] = pid;
+	w[2] = psize;
+	w[3] = 0;
+	memcpy(&w[4], val, psize);
+	memset((u8 *)buf + 16 + psize, 0, total - 16 - psize);
+
+	ret = vg_send(p, APM_CMD_SET_CFG, 0x150 + iid, &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
+	status = vg_graph_status(p, APM_CMD_SET_CFG, what);
+	dev_info(p->dev, "voice-graph-probe: %s status %#x\n", what, status);
+	return status;
+}
+
 /* Stock's own order (call-path.md section 1): RX opens, takes cal, prepares
  * and starts; then TX opens, takes cal, prepares and starts while RX is still
  * open; on call end both stop and close.  Each graph uses its own mapped
@@ -732,6 +772,20 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	if (ret) {
 		ret = -EIO;
 		goto out;
+	}
+
+	{
+		const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+
+		/* I2S_SINK 0x4023: {LPAIF, SECONDARY, SD2, ws internal}. */
+		ret = vg_ep_intf_cfg_oob(p, rx_buf, rx_map, rx_handle,
+					 MODULE_IID_I2S_SINK,
+					 PARAM_ID_I2S_INTF_CFG,
+					 i2s_cfg, 3, "RX I2S intf cfg");
+		if (ret) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 
 	ret = vg_cal_send_oob(p, rx_buf, rx_map, rx_handle,
@@ -804,6 +858,20 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	if (ret) {
 		ret = -EIO;
 		goto out;
+	}
+
+	{
+		const u32 cdma_cfg[3] = { 1, 4, 0x4 };
+
+		/* CODEC_DMA_SOURCE 0x43af: {LPAIF_RXTX, intf 4, 1ch mask}. */
+		ret = vg_ep_intf_cfg_oob(p2, tx_buf, tx_map, tx_handle,
+					 MODULE_IID_CODEC_DMA_SOURCE,
+					 PARAM_ID_CODEC_DMA_INTF_CFG,
+					 cdma_cfg, 3, "TX codec-DMA intf cfg");
+		if (ret) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 
 	ret = vg_cal_send_oob(p2, tx_buf, tx_map, tx_handle,
@@ -929,6 +997,7 @@ static int __init vg_init(void)
 	struct device_node *np;
 	struct device *gprdev;
 	u8 *buf = NULL;
+	size_t map_size = VG_BUF_SIZE;
 	dma_addr_t phys = 0;
 	dma_addr_t map_addr = 0;
 	int sid = -1;
@@ -1111,7 +1180,9 @@ static int __init vg_init(void)
 			ret = -ENODEV;
 			goto out_port;
 		}
-		buf = dma_alloc_coherent(&dai->dev, VG_BUF_SIZE, &phys, GFP_KERNEL);
+		if (mode == 13)
+			map_size = 2 * VG_BUF_SIZE;
+		buf = dma_alloc_coherent(&dai->dev, map_size, &phys, GFP_KERNEL);
 		if (!buf) {
 			dev_err(p->dev, "voice-graph-probe: dma_alloc_coherent failed\n");
 			ret = -ENOMEM;
@@ -1122,10 +1193,15 @@ static int __init vg_init(void)
 		if (sid >= 0)
 			map_addr |= (u64)sid << 32;
 		dev_info(p->dev, "voice-graph-probe: mode=%d blob=%u B dma=%pad "
-			 "map=%#llx sid=%d\n", mode, len, &phys,
-			 (unsigned long long)map_addr, sid);
+			 "map=%#llx size=%zu sid=%d\n", mode, len, &phys,
+			 (unsigned long long)map_addr, map_size, sid);
+		if (mode == 13)
+			dev_info(p->dev, "voice-graph-probe: RX slot %#llx, "
+				 "TX slot %#llx (one map)\n",
+				 (unsigned long long)(map_addr + VG_BUF_SIZE),
+				 (unsigned long long)map_addr);
 		memcpy(buf, blob, len);
-		ret = vg_map(p, map_addr, VG_BUF_SIZE, &handle);
+		ret = vg_map(p, map_addr, map_size, &handle);
 		if (ret)
 			goto out_buf;
 	} else {
@@ -1176,11 +1252,13 @@ static int __init vg_init(void)
 		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
 					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
 	else if (mode == 13)
-		/* A found only the boot's first coherent address (0xffdfe000)
-		 * readable by the ADSP; the TX payload reuses that region after
-		 * the APM has consumed RX's open payload, exactly as cal does.
+		/* One 16 K map: the allocation is 16 K aligned (0xffdfc000),
+		 * so the RX slot is +8 K -- the address every accepted open
+		 * has used -- and TX is the map base.  One token, one handle.
 		 */
-		ret = vg_oob_stock_sequence(p, p2, buf, map_addr, handle,
+		ret = vg_oob_stock_sequence(p, p2,
+					    buf + VG_BUF_SIZE,
+					    map_addr + VG_BUF_SIZE, handle,
 					    buf, map_addr, handle, sec_ibit);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
@@ -1223,7 +1301,7 @@ out_map:
 		vg_unmap(p, handle);
 out_buf:
 	if (buf)
-		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf, phys);
+		dma_free_coherent(&dai->dev, map_size, buf, phys);
 out_bedai:
 	if (sec_ibit)
 		clk_put(sec_ibit);
