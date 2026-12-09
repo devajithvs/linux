@@ -62,14 +62,14 @@ static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
 
 	for (i = 0; i < ARRAY_SIZE(pins); i++) {
 		if (on)
-			ret = snd_soc_dapm_force_enable_pin(&card->dapm, pins[i]);
+			ret = snd_soc_dapm_force_enable_pin(card->dapm, pins[i]);
 		else
-			ret = snd_soc_dapm_disable_pin(&card->dapm, pins[i]);
+			ret = snd_soc_dapm_disable_pin(card->dapm, pins[i]);
 		if (ret)
 			dev_warn(card->dev, "voice capture pin %s: %d\n",
 				 pins[i], ret);
 	}
-	snd_soc_dapm_sync(&card->dapm);
+	snd_soc_dapm_sync(card->dapm);
 	data->voice_capture_power = on;
 
 	return 1;
