@@ -35,7 +35,9 @@
  * mode=13 out of band, RX and TX as two graphs in stock order: RX opens,
  *         takes the filtered cal, PREPARE and START, then TX does the same
  *         while RX stays open; then both STOP and CLOSE.  Each graph has its
- *         own mapped buffer, as stock's two hostless PCMs do.
+ *         own mapped buffer, as stock's two hostless PCMs do.  After each
+ *         open it sets the real VSID (VOICEMMODE1) and TX's channel info,
+ *         as stock does, and aborts on the first non-zero APM status.
  *
  * Modes 0-5 and 11-13 send out of band; F0670's SID fix is what makes the
  * ADSP's first read translate.  Modes 6-10 are in band.  Calibration is the stock VCCD
@@ -76,6 +78,10 @@
 #define APM_PARAM_ID_SUB_GRAPH_LIST		0x08001005
 #define APM_MODULE_INSTANCE_ID			0x00000001
 #define APM_MEMORY_MAP_SHMEM8_4K_POOL		3
+#define VCPM_MODULE_INSTANCE_ID			4
+#define VCPM_PARAM_ID_VSID			0x080011bc
+#define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
+#define VOICEMMODE1				0x11c05000
 #define APM_SVC_ID				1
 #define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
@@ -509,6 +515,8 @@ static int vg_cal_send_oob(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
 		dev_info(p->dev, "voice-graph-probe: CAL OOB sg %#x %u B "
 			 "(skipped %u VCPM) status %#x\n",
 			 vg_cal_sg[i].sg_id, dst, skipped, status);
+		if (status)
+			return status;
 	}
 	return 0;
 }
@@ -634,6 +642,53 @@ close:
 	return ret ? ret : 0;
 }
 
+/* Stock sets the real VSID on the graph after open, before cal and start
+ * (PAL ConfigSessionAlsaVoice.cpp:945,997; TX also gets its channel info at
+ * :1119).  Both records are apm_module_param_data_t addressed to VCPM IID 4,
+ * 8-byte padded, in the graph's mapped buffer.
+ */
+static int vg_vcpm_config_oob(struct vg_probe *p, u8 *buf,
+			      dma_addr_t map_addr, u32 handle,
+			      u32 vsid, bool tx_channels)
+{
+	struct vg_cmd_hdr hdr = {
+		.lsw = lower_32_bits(map_addr),
+		.msw = upper_32_bits(map_addr),
+		.handle = handle,
+	};
+	u32 *w = (u32 *)buf;
+	u32 words = 0;
+	int ret, status;
+
+	w[0] = VCPM_MODULE_INSTANCE_ID;
+	w[1] = VCPM_PARAM_ID_VSID;
+	w[2] = 4;
+	w[3] = 0;
+	w[4] = vsid;
+	w[5] = 0;	/* 8-byte pad */
+	words = 6;
+	if (tx_channels) {
+		w[6] = VCPM_MODULE_INSTANCE_ID;
+		w[7] = VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO;
+		w[8] = 8;
+		w[9] = 0;
+		w[10] = vsid;
+		w[11] = 1;
+		words = 12;
+	}
+	hdr.size = words * 4;
+
+	ret = vg_send(p, APM_CMD_SET_CFG, tx_channels ? 0x140 : 0x13f,
+		      &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
+	status = vg_graph_status(p, APM_CMD_SET_CFG,
+				 tx_channels ? "TX vcpm cfg" : "RX vcpm cfg");
+	dev_info(p->dev, "voice-graph-probe: %s status %#x\n",
+		 tx_channels ? "TX vcpm cfg" : "RX vcpm cfg", status);
+	return status;
+}
+
 /* Stock's own order (call-path.md section 1): RX opens, takes cal, prepares
  * and starts; then TX opens, takes cal, prepares and starts while RX is still
  * open; on call end both stop and close.  Each graph uses its own mapped
@@ -667,28 +722,39 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	rx_open = true;
 	dev_info(p->dev, "voice-graph-probe: RX OPEN ACCEPTED status 0\n");
 
+	ret = vg_vcpm_config_oob(p, rx_buf, rx_map, rx_handle,
+				 VOICEMMODE1, false);
+	if (ret) {
+		ret = -EIO;
+		goto out;
+	}
+
 	ret = vg_cal_send_oob(p, rx_buf, rx_map, rx_handle,
 			      vg_sg_id, VG_NUM_SG);
-	if (ret)
+	if (ret) {
+		ret = -EIO;
 		goto out;
+	}
 
 	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
 			       APM_CMD_GRAPH_PREPARE, 0x104,
 			       vg_sg_id, VG_NUM_SG, "RX prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: RX PREPARE status %#x, "
-			 "no start\n", status);
-	} else {
-		status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
-				       APM_CMD_GRAPH_START, 0x108,
-				       vg_sg_id, VG_NUM_SG, "RX start");
-		if (status == 0)
-			dev_info(p->dev, "voice-graph-probe: RX GRAPH STARTED "
-				 "status 0\n");
-		else
-			dev_info(p->dev, "voice-graph-probe: RX START status %#x\n",
-				 status);
+			 "aborting\n", status);
+		ret = -EIO;
+		goto out;
 	}
+	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
+			       APM_CMD_GRAPH_START, 0x108,
+			       vg_sg_id, VG_NUM_SG, "RX start");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: RX START status %#x, "
+			 "aborting\n", status);
+		ret = -EIO;
+		goto out;
+	}
+	dev_info(p->dev, "voice-graph-probe: RX GRAPH STARTED status 0\n");
 
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
 	ret = vg_graph_open(p2, true, tx_map, tx_handle, vg_tx_open_spf,
@@ -707,28 +773,39 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	tx_open = true;
 	dev_info(p->dev, "voice-graph-probe: TX OPEN ACCEPTED status 0\n");
 
+	ret = vg_vcpm_config_oob(p2, tx_buf, tx_map, tx_handle,
+				 VOICEMMODE1, true);
+	if (ret) {
+		ret = -EIO;
+		goto out;
+	}
+
 	ret = vg_cal_send_oob(p2, tx_buf, tx_map, tx_handle,
 			      vg_tx_sg_id, VG_TX_NUM_SG);
-	if (ret)
+	if (ret) {
+		ret = -EIO;
 		goto out;
+	}
 
 	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
 			       APM_CMD_GRAPH_PREPARE, 0x10a,
 			       vg_tx_sg_id, VG_TX_NUM_SG, "TX prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: TX PREPARE status %#x, "
-			 "no start\n", status);
-	} else {
-		status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
-				       APM_CMD_GRAPH_START, 0x10b,
-				       vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
-		if (status == 0)
-			dev_info(p->dev, "voice-graph-probe: TX GRAPH STARTED "
-				 "status 0\n");
-		else
-			dev_info(p->dev, "voice-graph-probe: TX START status %#x\n",
-				 status);
+			 "aborting\n", status);
+		ret = -EIO;
+		goto out;
 	}
+	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
+			       APM_CMD_GRAPH_START, 0x10b,
+			       vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: TX START status %#x, "
+			 "aborting\n", status);
+		ret = -EIO;
+		goto out;
+	}
+	dev_info(p->dev, "voice-graph-probe: TX GRAPH STARTED status 0\n");
 
 out:
 	if (tx_open) {
