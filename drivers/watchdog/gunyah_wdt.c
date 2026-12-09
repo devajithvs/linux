@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/processor.h>
+#include <linux/reboot.h>
 #include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/timer.h>
@@ -181,6 +182,102 @@ static int __init nord4_hang_init(void)
 		cpu_relax();
 }
 late_initcall(nord4_hang_init);
+
+/*
+ * Unattended-reset dead-man (F0683). A userspace-detected wedge has no usable
+ * reset on this phone: the armed Gunyah vWDT did not bite a live AP, and with
+ * max_hw_heartbeat_ms unset the watchdog core does not ping either. This timer
+ * lives only in the kernel: nord4.deadman=<seconds> arms it at boot, and when
+ * the deadline passes it calls emergency_restart() from softirq, so no process
+ * exec, systemd or D-Bus is involved.
+ *
+ * Writing deadman_secs re-arms from now (0 disarms), which lets a long test
+ * extend its deadline instead of going bare. With no parameter and no write
+ * the hook does nothing, so the daily image carries dead code only.
+ *
+ * Limit, stated: a CPU set with interrupts off on every core cannot run it;
+ * that class needs a hardware watchdog.
+ */
+static unsigned int deadman_secs;
+static bool deadman_on;
+static bool deadman_ready;
+static struct timer_list deadman_timer;
+
+static void nord4_deadman_fire(struct timer_list *t)
+{
+	if (!READ_ONCE(deadman_on))
+		return;
+
+	pr_emerg("nord4-deadman: deadline passed (%us), emergency restart\n",
+		 READ_ONCE(deadman_secs));
+	emergency_restart();
+}
+
+static void nord4_deadman_rearm(unsigned int secs)
+{
+	WRITE_ONCE(deadman_secs, secs);
+
+	if (!secs) {
+		WRITE_ONCE(deadman_on, false);
+		timer_delete_sync(&deadman_timer);
+		pr_info("nord4-deadman: disarmed\n");
+		return;
+	}
+
+	WRITE_ONCE(deadman_on, true);
+	mod_timer(&deadman_timer, jiffies + (unsigned long)secs * HZ);
+	pr_info("nord4-deadman: armed, restart in %us unless re-armed\n", secs);
+}
+
+static int nord4_deadman_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int secs;
+	int ret;
+
+	if (!READ_ONCE(deadman_ready))
+		return -EAGAIN;
+
+	ret = kstrtouint(val, 0, &secs);
+	if (ret)
+		return ret;
+
+	nord4_deadman_rearm(secs);
+	return 0;
+}
+
+static const struct kernel_param_ops nord4_deadman_ops = {
+	.set = nord4_deadman_set,
+	.get = param_get_uint,
+};
+module_param_cb(deadman_secs, &nord4_deadman_ops, &deadman_secs, 0644);
+MODULE_PARM_DESC(deadman_secs,
+		 "Seconds until emergency_restart; write to re-arm from now, 0 disarms");
+
+static int __init nord4_deadman_setup(char *str)
+{
+	unsigned int secs;
+	int ret;
+
+	ret = kstrtouint(str, 0, &secs);
+	if (ret)
+		return ret;
+
+	deadman_secs = secs;
+	return 0;
+}
+early_param("nord4.deadman", nord4_deadman_setup);
+
+static int __init nord4_deadman_init(void)
+{
+	timer_setup(&deadman_timer, nord4_deadman_fire, 0);
+	WRITE_ONCE(deadman_ready, true);
+
+	if (deadman_secs)
+		nord4_deadman_rearm(deadman_secs);
+
+	return 0;
+}
+late_initcall(nord4_deadman_init);
 
 static int gunyah_wdt_set_timeout(struct watchdog_device *wdd,
 				  unsigned int timeout_sec)
