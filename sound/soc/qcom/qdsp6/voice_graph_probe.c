@@ -109,6 +109,10 @@
  * under this one handle.
  */
 #define VG_VCPM_BASE				(2 * VG_BUF_SIZE)
+/* TX VSID+channel SET_CFG while the TX open is in flight: after the VCPM
+ * tables (which end below +38672) and before the 64 KiB map ends.
+ */
+#define VG_TX_CFG_OFF				(5 * VG_BUF_SIZE)
 #define VG_MAP_SIZE				65536
 /*
  * In-band per-packet ceiling.  The GLINK TX FIFO is SZ_16K and qcom_glink_tx()
@@ -185,7 +189,13 @@ static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 	return 0;
 }
 
-static int vg_send(struct vg_probe *p, u32 opcode, u32 token, const void *body, size_t len)
+/* Build and send one GPR packet, without waiting for its response.  vg_send()
+ * is build + wait for every ordinary caller; the daemon's TX graph open uses
+ * the two halves separately (F0679: stock's AGM open does not block, and the
+ * APM defers the second voice-call graph open until the VSID config arrives).
+ */
+static int vg_send_build(struct vg_probe *p, u32 opcode, u32 token,
+			 const void *body, size_t len)
 {
 	struct gpr_pkt *pkt;
 	int size = GPR_HDR_SIZE + len;
@@ -219,13 +229,24 @@ static int vg_send(struct vg_probe *p, u32 opcode, u32 token, const void *body, 
 		dev_err(p->dev, "voice-graph-probe: opcode=%#x send failed: %d\n", opcode, ret);
 		return ret;
 	}
+	return 0;
+}
 
+static int vg_wait(struct vg_probe *p, u32 opcode)
+{
 	if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
 		dev_err(p->dev, "voice-graph-probe: opcode=%#x NO RESPONSE in %d s\n",
 			opcode, VG_TIMEOUT / HZ);
 		return -ETIMEDOUT;
 	}
 	return 0;
+}
+
+static int vg_send(struct vg_probe *p, u32 opcode, u32 token, const void *body, size_t len)
+{
+	int ret = vg_send_build(p, opcode, token, body, len);
+
+	return ret ? ret : vg_wait(p, opcode);
 }
 
 static int vg_map(struct vg_probe *p, dma_addr_t phys, u32 size, u32 *handle)
@@ -309,6 +330,23 @@ static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 hand
 	}
 
 	return vg_inband_cmd(p, APM_CMD_GRAPH_OPEN, 0x102, blob, len, "open");
+}
+
+/* The TX graph open without the response wait.  The daemon sends the TX
+ * VSID+channel config while this open is in flight, on the RX client, which
+ * the owner's call proved is served while the TX open is pending (F0679).
+ */
+static int vg_graph_open_async(struct vg_probe *p, dma_addr_t phys, u32 handle,
+			       u32 len)
+{
+	struct vg_cmd_hdr hdr = {
+		.lsw = lower_32_bits(phys),
+		.msw = upper_32_bits(phys),
+		.handle = handle,
+		.size = len,
+	};
+
+	return vg_send_build(p, APM_CMD_GRAPH_OPEN, 0x102, &hdr, sizeof(hdr));
 }
 
 static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
@@ -1335,13 +1373,28 @@ static int vg_daemon_start(u32 vsid)
 	}
 	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
 
-	/* ---- TX: only after RX started; a failure here keeps RX ---- */
+	/* ---- TX: only after RX started; a failure here keeps RX ----
+	 * The open is asynchronous and its VSID+channel config follows on the
+	 * RX client before the wait: the APM defers a second voice-call graph
+	 * open on the VCPM proxy until that config arrives (F0679).  Sending
+	 * the open first and waiting for it was the deadlock.
+	 */
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
-	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
-			    VG_TX_OPEN_LEN);
+	ret = vg_graph_open_async(vgd.p2, tx_map, vgd.handle, VG_TX_OPEN_LEN);
 	if (ret) {
 		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed: %d; RX left running\n",
 			ret);
+		goto fail_tx;
+	}
+	ret = vg_vcpm_config_oob(vgd.p, vgd.buf + VG_TX_CFG_OFF,
+				 vgd.map_addr + VG_TX_CFG_OFF, vgd.handle,
+				 vsid, true);
+	if (ret)
+		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg (VSID + channel) send failed: %d\n",
+			ret);
+	if (vg_wait(vgd.p2, APM_CMD_GRAPH_OPEN)) {
+		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed; RX left running\n");
+		ret = -ETIMEDOUT;
 		goto fail_tx;
 	}
 	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
@@ -1353,11 +1406,9 @@ static int vg_daemon_start(u32 vsid)
 	}
 	vgd.tx_open = true;
 	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
-
-	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
 	if (ret) {
-		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg (VSID + channel) failed: %d\n",
-			ret);
+		/* The open was accepted but its config failed: close TX but keep RX. */
+		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg failed after open\n");
 		ret = -EIO;
 		goto fail_tx;
 	}
