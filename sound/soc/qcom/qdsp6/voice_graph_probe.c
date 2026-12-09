@@ -1181,6 +1181,24 @@ static int vg_daemon_start(u32 vsid)
 	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
 		 vsid);
 
+	/* Step 87 (1): the stock order opens both hostless PCMs before either
+	 * pcm_start (PAL SessionAlsaVoice::start: pcm_open RX, pcm_open TX,
+	 * then pcm_start RX, pcm_start TX; each open is the graph's startup).
+	 * Only the TX open moves earlier; nothing else changes.
+	 */
+	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
+			    VG_TX_OPEN_LEN);
+	if (ret)
+		goto fail;
+	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
+	if (status) {
+		ret = -EIO;
+		goto fail;
+	}
+	vgd.tx_open = true;
+	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+
 	ret = vg_vcpm_config_oob(vgd.p, rx_buf, rx_map, vgd.handle, vsid, false);
 	if (ret) {
 		ret = -EIO;
@@ -1238,19 +1256,6 @@ static int vg_daemon_start(u32 vsid)
 		goto fail;
 	}
 	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
-
-	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
-	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
-			    VG_TX_OPEN_LEN);
-	if (ret)
-		goto fail;
-	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
-	if (status) {
-		ret = -EIO;
-		goto fail;
-	}
-	vgd.tx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
 
 	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
 	if (ret) {
