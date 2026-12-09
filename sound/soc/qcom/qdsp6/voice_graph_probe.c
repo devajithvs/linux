@@ -109,8 +109,9 @@
  * under this one handle.
  */
 #define VG_VCPM_BASE				(2 * VG_BUF_SIZE)
-/* TX VSID+channel SET_CFG while the TX open is in flight: after the VCPM
- * tables (which end below +38672) and before the 64 KiB map ends.
+/* TX VSID+channel SET_CFG slot: after the VCPM tables (which end below
+ * +38672) and before the 64 KiB map ends.  It is written once both graphs
+ * are open, so it never overlaps the TX open payload at +8K.
  */
 #define VG_TX_CFG_OFF				(5 * VG_BUF_SIZE)
 #define VG_MAP_SIZE				65536
@@ -190,9 +191,8 @@ static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 }
 
 /* Build and send one GPR packet, without waiting for its response.  vg_send()
- * is build + wait for every ordinary caller; the daemon's TX graph open uses
- * the two halves separately (F0679: stock's AGM open does not block, and the
- * APM defers the second voice-call graph open until the VSID config arrives).
+ * is build + wait; the two halves stay separate so a caller can choose when
+ * to wait.
  */
 static int vg_send_build(struct vg_probe *p, u32 opcode, u32 token,
 			 const void *body, size_t len)
@@ -330,23 +330,6 @@ static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 hand
 	}
 
 	return vg_inband_cmd(p, APM_CMD_GRAPH_OPEN, 0x102, blob, len, "open");
-}
-
-/* The TX graph open without the response wait.  The daemon sends the TX
- * VSID+channel config while this open is in flight, on the RX client, which
- * the owner's call proved is served while the TX open is pending (F0679).
- */
-static int vg_graph_open_async(struct vg_probe *p, dma_addr_t phys, u32 handle,
-			       u32 len)
-{
-	struct vg_cmd_hdr hdr = {
-		.lsw = lower_32_bits(phys),
-		.msw = upper_32_bits(phys),
-		.handle = handle,
-		.size = len,
-	};
-
-	return vg_send_build(p, APM_CMD_GRAPH_OPEN, 0x102, &hdr, sizeof(hdr));
 }
 
 static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
@@ -1231,14 +1214,17 @@ static void vg_daemon_cleanup_locked(void)
 
 static int vg_daemon_start(u32 vsid)
 {
-	/* Stock's order (docs/plans/call-audio.md section 3 item 8, F0673):
-	 * RX opens at the map base, takes the VSID and its I2S endpoint
-	 * records, registers its VCPM tables, votes the MI2S clock and starts;
-	 * TX then opens at +8K and runs the same sequence on the codec-DMA
-	 * source.  A TX failure stops and closes TX alone, so RX stays started
-	 * and the owner still hears the far end.
+	/* Stock's order, corrected (F0679/F0680; results/audio/
+	 * 2026-12-09-voice-tx-stock-order/): both hostless front ends open
+	 * with the DONT_CARE VSID first -- RX at +0, TX at +8K -- so the APM
+	 * keeps one VCPM proxy manager for the call; only then is the real
+	 * VSID set, on each graph's own client.  RX then takes its I2S
+	 * endpoint records, registers its VCPM tables, votes the MI2S clock
+	 * and starts; TX runs the same sequence on the codec-DMA source.  A
+	 * TX failure stops and closes TX alone, so RX stays started and the
+	 * owner still hears the far end.
 	 *
-	 * vg_send waits at most VG_TIMEOUT (15 s) for every APM reply, so the
+	 * vg_send waits at most VG_TIMEOUT (15 s) for every APM reply, so a
 	 * TX open the APM does not answer (F0673) cannot hang the daemon.
 	 */
 	u8 *rx_buf = vgd.buf;
@@ -1260,7 +1246,8 @@ static int vg_daemon_start(u32 vsid)
 	 */
 	const u32 ep_mf[3] = { 48000, (2 << 16) | 32, 1 };
 	const u32 ep_fs[1] = { 1 };
-	int ret = 0, status;
+	int ret = 0, status, tx_err = 0;
+	bool tx_ok = true;
 
 	if (!vsid)
 		return -EINVAL;
@@ -1276,7 +1263,7 @@ static int vg_daemon_start(u32 vsid)
 	rx_map = vgd.map_addr;
 	tx_map = vgd.map_addr + VG_BUF_SIZE;
 
-	/* ---- RX: stock's first graph ---- */
+	/* ---- RX: the first graph, with the payload's DONT_CARE VSID ---- */
 	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
 	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
 			    VG_OPEN_LEN);
@@ -1296,6 +1283,36 @@ static int vg_daemon_start(u32 vsid)
 	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
 		 vsid);
 
+	/* The TX open follows immediately, still with the payload's DONT_CARE
+	 * VSID: while no real VSID exists the APM reuses the one VCPM proxy
+	 * manager for both graphs.  Opening TX only after RX's real VSID
+	 * creates a second DONT_CARE manager, and the TX VSID SET_CFG then
+	 * merges it while its open is pending -- the merge writes through a
+	 * NULL proxy_sg_list_ptr and kills the APM (F0680,
+	 * results/audio/2026-12-09-voice-tx-stock-order/).
+	 */
+	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
+			    VG_TX_OPEN_LEN);
+	if (ret) {
+		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed: %d; RX continues\n",
+			ret);
+		tx_err = ret;
+		tx_ok = false;
+	} else {
+		status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
+		if (status) {
+			dev_err(vgd.p2->dev, "voice-graph: daemon TX open APM status %#x; RX continues\n",
+				status);
+			tx_err = -EIO;
+			tx_ok = false;
+		} else {
+			vgd.tx_open = true;
+			dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+		}
+	}
+
+	/* Both graphs exist: set the real VSID on each graph's own client. */
 	ret = vg_vcpm_config_oob(vgd.p, rx_buf, rx_map, vgd.handle, vsid, false);
 	if (ret) {
 		dev_err(vgd.p->dev, "voice-graph: daemon RX vcpm cfg failed: %d\n",
@@ -1303,6 +1320,20 @@ static int vg_daemon_start(u32 vsid)
 		ret = -EIO;
 		goto fail_rx;
 	}
+	if (tx_ok) {
+		ret = vg_vcpm_config_oob(vgd.p2, vgd.buf + VG_TX_CFG_OFF,
+					 vgd.map_addr + VG_TX_CFG_OFF, vgd.handle,
+					 vsid, true);
+		if (ret) {
+			dev_err(vgd.p2->dev, "voice-graph: daemon TX vcpm cfg failed: %d; closing TX, RX continues\n",
+				ret);
+			vg_daemon_cleanup_tx_locked();
+			tx_err = -EIO;
+			tx_ok = false;
+		}
+	}
+
+	/* ---- RX: records, VCPM tables, clock, PREPARE, START ---- */
 	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
 				 MODULE_IID_I2S_SINK, PARAM_ID_I2S_INTF_CFG,
 				 i2s_cfg, 3, "daemon RX I2S intf cfg");
@@ -1373,43 +1404,9 @@ static int vg_daemon_start(u32 vsid)
 	}
 	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
 
-	/* ---- TX: only after RX started; a failure here keeps RX ----
-	 * The open is asynchronous and its VSID+channel config follows on the
-	 * RX client before the wait: the APM defers a second voice-call graph
-	 * open on the VCPM proxy until that config arrives (F0679).  Sending
-	 * the open first and waiting for it was the deadlock.
-	 */
-	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
-	ret = vg_graph_open_async(vgd.p2, tx_map, vgd.handle, VG_TX_OPEN_LEN);
-	if (ret) {
-		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed: %d; RX left running\n",
-			ret);
-		goto fail_tx;
-	}
-	ret = vg_vcpm_config_oob(vgd.p, vgd.buf + VG_TX_CFG_OFF,
-				 vgd.map_addr + VG_TX_CFG_OFF, vgd.handle,
-				 vsid, true);
-	if (ret)
-		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg (VSID + channel) send failed: %d\n",
-			ret);
-	if (vg_wait(vgd.p2, APM_CMD_GRAPH_OPEN)) {
-		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed; RX left running\n");
-		ret = -ETIMEDOUT;
-		goto fail_tx;
-	}
-	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
-	if (status) {
-		dev_err(vgd.p2->dev, "voice-graph: daemon TX open APM status %#x; RX left running\n",
-			status);
-		ret = -EIO;
-		goto fail_tx;
-	}
-	vgd.tx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
-	if (ret) {
-		/* The open was accepted but its config failed: close TX but keep RX. */
-		dev_err(vgd.p->dev, "voice-graph: daemon TX vcpm cfg failed after open\n");
-		ret = -EIO;
+	/* ---- TX half: opened and VSID-configured above ---- */
+	if (!tx_ok) {
+		ret = tx_err;
 		goto fail_tx;
 	}
 	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
