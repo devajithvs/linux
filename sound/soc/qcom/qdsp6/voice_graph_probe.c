@@ -928,11 +928,11 @@ static int __init vg_init(void)
 	struct clk *sec_ibit = NULL;
 	struct device_node *np;
 	struct device *gprdev;
-	u8 *buf = NULL, *buf2 = NULL;
-	dma_addr_t phys = 0, phys2 = 0;
-	dma_addr_t map_addr = 0, map_addr2 = 0;
+	u8 *buf = NULL;
+	dma_addr_t phys = 0;
+	dma_addr_t map_addr = 0;
 	int sid = -1;
-	u32 handle = 0, handle2 = 0;
+	u32 handle = 0;
 	u32 sgs_buf[VG_RXTX_NUM_SG];
 	const u32 *sgs = sgs_buf;
 	const u8 *blob;
@@ -1128,28 +1128,6 @@ static int __init vg_init(void)
 		ret = vg_map(p, map_addr, VG_BUF_SIZE, &handle);
 		if (ret)
 			goto out_buf;
-		if (mode == 13) {
-			/* Stock maps one buffer per hostless PCM; the TX
-			 * graph must not overwrite the still-open RX payload.
-			 */
-			buf2 = dma_alloc_coherent(&dai->dev, VG_BUF_SIZE,
-						  &phys2, GFP_KERNEL);
-			if (!buf2) {
-				dev_err(p->dev, "voice-graph-probe: second "
-					"dma_alloc_coherent failed\n");
-				ret = -ENOMEM;
-				goto out_map;
-			}
-			map_addr2 = (u64)phys2;
-			if (sid >= 0)
-				map_addr2 |= (u64)sid << 32;
-			dev_info(p->dev, "voice-graph-probe: TX dma=%pad "
-				 "map=%#llx\n", &phys2,
-				 (unsigned long long)map_addr2);
-			ret = vg_map(p2, map_addr2, VG_BUF_SIZE, &handle2);
-			if (ret)
-				goto out_buf2;
-		}
 	} else {
 		dev_info(p->dev, "voice-graph-probe: mode=%d in-band blob=%u B "
 			 "limit=%u B\n", mode, len, VG_INBAND_MAX_BLOB);
@@ -1198,8 +1176,12 @@ static int __init vg_init(void)
 		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
 					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
 	else if (mode == 13)
+		/* A found only the boot's first coherent address (0xffdfe000)
+		 * readable by the ADSP; the TX payload reuses that region after
+		 * the APM has consumed RX's open payload, exactly as cal does.
+		 */
 		ret = vg_oob_stock_sequence(p, p2, buf, map_addr, handle,
-					    buf2, map_addr2, handle2, sec_ibit);
+					    buf, map_addr, handle, sec_ibit);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
 	if (mode >= 6)
@@ -1237,13 +1219,8 @@ static int __init vg_init(void)
 	ret = 0;
 
 out_map:
-	if (oob && handle2)
-		vg_unmap(p2, handle2);
 	if (oob && handle)
 		vg_unmap(p, handle);
-out_buf2:
-	if (buf2)
-		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf2, phys2);
 out_buf:
 	if (buf)
 		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf, phys);
