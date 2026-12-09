@@ -4,6 +4,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -46,6 +47,45 @@ static int sc8280xp_voice_capture_power_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * (b): the WCD937x SDW slave and the SoundWire TX master are runtime-suspended
+ * while nothing streams; force-enabling the LPASS macro pins alone does not
+ * power the bus or the codec.  Resume both with the control and release them
+ * with it.  The slave's parent is the SoundWire master device.
+ */
+static int sc8280xp_voice_capture_power_bus(bool on)
+{
+	struct snd_soc_component *codec;
+	struct device *master;
+	int ret;
+
+	codec = snd_soc_lookup_component_by_name("wcd937x_codec");
+	if (!codec)
+		return -ENODEV;
+	master = codec->dev->parent;
+	if (on) {
+		ret = pm_runtime_get_sync(codec->dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(codec->dev);
+			return ret;
+		}
+		if (master) {
+			ret = pm_runtime_get_sync(master);
+			if (ret < 0) {
+				pm_runtime_put_noidle(master);
+				pm_runtime_put_sync(codec->dev);
+				return ret;
+			}
+		}
+	} else {
+		if (master)
+			pm_runtime_put_sync(master);
+		pm_runtime_put_sync(codec->dev);
+	}
+
+	return 0;
+}
+
 static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
 					    struct snd_ctl_elem_value *ucontrol)
 {
@@ -55,11 +95,17 @@ static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
 	bool on = ucontrol->value.integer.value[0];
-	int i, ret = 0;
+	int i, ret = 0, bus_ret;
 
 	if (on == data->voice_capture_power)
 		return 0;
 
+	if (on) {
+		bus_ret = sc8280xp_voice_capture_power_bus(true);
+		if (bus_ret && bus_ret != -ENODEV)
+			dev_warn(card->dev, "voice capture bus power: %d\n",
+				 bus_ret);
+	}
 	for (i = 0; i < ARRAY_SIZE(pins); i++) {
 		if (on)
 			ret = snd_soc_dapm_force_enable_pin(card->dapm, pins[i]);
@@ -70,6 +116,8 @@ static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
 				 pins[i], ret);
 	}
 	snd_soc_dapm_sync(card->dapm);
+	if (!on)
+		sc8280xp_voice_capture_power_bus(false);
 	data->voice_capture_power = on;
 
 	return 1;
