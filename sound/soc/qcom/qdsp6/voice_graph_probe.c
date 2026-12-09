@@ -38,6 +38,9 @@
  *         own mapped buffer, as stock's two hostless PCMs do.  After each
  *         open it sets the real VSID (VOICEMMODE1) and TX's channel info,
  *         as stock does, and aborts on the first non-zero APM status.
+ *         Before RX prepare it votes the secondary MI2S bit clock exactly
+ *         as q6i2s_hw_params does (48k x 2ch x 32, clk_prepare_enable via
+ *         q6prm), and releases it after STOP.
  *
  * Modes 0-5 and 11-13 send out of band; F0670's SID fix is what makes the
  * ADSP's first read translate.  Modes 6-10 are in band.  Calibration is the stock VCCD
@@ -52,6 +55,7 @@
 #include <linux/wait.h>
 #include <linux/err.h>
 #include <linux/dma-mapping.h>
+#include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -698,9 +702,10 @@ static int vg_vcpm_config_oob(struct vg_probe *p, u8 *buf,
 static int vg_oob_stock_sequence(struct vg_probe *p,
 				 struct vg_probe *p2,
 				 u8 *rx_buf, dma_addr_t rx_map, u32 rx_handle,
-				 u8 *tx_buf, dma_addr_t tx_map, u32 tx_handle)
+				 u8 *tx_buf, dma_addr_t tx_map, u32 tx_handle,
+				 struct clk *sec_ibit)
 {
-	bool rx_open = false, tx_open = false;
+	bool rx_open = false, tx_open = false, voted = false;
 	int ret = 0, status;
 
 	dev_info(p->dev, "voice-graph-probe: stock order: RX open/cal/prepare/"
@@ -734,6 +739,27 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	if (ret) {
 		ret = -EIO;
 		goto out;
+	}
+
+	/* Exactly q6i2s_hw_params' vote for SECONDARY_MI2S_RX: rate 48k x
+	 * 2ch x 32-bit, then clk_prepare_enable, which is q6prm's
+	 * REQUEST_HW_RSC for SEC_MI2S_IBIT.  Released after STOP below.
+	 */
+	if (sec_ibit) {
+		ret = clk_set_rate(sec_ibit, 48000 * 2 * 32);
+		if (ret) {
+			dev_err(p->dev, "voice-graph-probe: sec-mi2s-ibit "
+				"set_rate failed: %d\n", ret);
+			goto out;
+		}
+		ret = clk_prepare_enable(sec_ibit);
+		if (ret) {
+			dev_err(p->dev, "voice-graph-probe: sec-mi2s-ibit "
+				"enable failed: %d\n", ret);
+			goto out;
+		}
+		voted = true;
+		dev_info(p->dev, "voice-graph-probe: SEC_MI2S_IBIT 3072000 Hz voted\n");
 	}
 
 	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
@@ -820,6 +846,10 @@ out:
 		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_CLOSE,
 			      0x10f, vg_sg_id, VG_NUM_SG, "RX close");
 	}
+	if (voted) {
+		clk_disable_unprepare(sec_ibit);
+		dev_info(p->dev, "voice-graph-probe: SEC_MI2S_IBIT released\n");
+	}
 	return ret;
 }
 
@@ -894,7 +924,8 @@ static int vg_graph_status(struct vg_probe *p, u32 opcode, const char *what)
 static int __init vg_init(void)
 {
 	struct vg_probe *p = NULL, *p2 = NULL;
-	struct platform_device *dai = NULL;
+	struct platform_device *dai = NULL, *bedai = NULL;
+	struct clk *sec_ibit = NULL;
 	struct device_node *np;
 	struct device *gprdev;
 	u8 *buf = NULL, *buf2 = NULL;
@@ -951,6 +982,25 @@ static int __init vg_init(void)
 		if (IS_ERR(p2->port)) {
 			ret = PTR_ERR(p2->port);
 			goto out_p2;
+		}
+		/* The DAI's own clock: q6i2s_hw_params votes it at 48k x 2ch
+		 * x 32-bit; the clock provider is q6prm (LPASS_CLK_ID_
+		 * SEC_MI2S_IBIT, COUPLE_NO).
+		 */
+		np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-lpass-dais");
+		bedai = np ? of_find_device_by_node(np) : NULL;
+		of_node_put(np);
+		if (!bedai) {
+			dev_err(p->dev, "voice-graph-probe: bedais device not found\n");
+			ret = -ENODEV;
+			goto out_p2;
+		}
+		sec_ibit = clk_get(&bedai->dev, "sec-mi2s-ibit");
+		if (IS_ERR(sec_ibit)) {
+			ret = PTR_ERR(sec_ibit);
+			sec_ibit = NULL;
+			dev_err(p->dev, "voice-graph-probe: sec-mi2s-ibit missing\n");
+			goto out_bedai;
 		}
 	}
 
@@ -1149,7 +1199,7 @@ static int __init vg_init(void)
 					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
 	else if (mode == 13)
 		ret = vg_oob_stock_sequence(p, p2, buf, map_addr, handle,
-					    buf2, map_addr2, handle2);
+					    buf2, map_addr2, handle2, sec_ibit);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
 	if (mode >= 6)
@@ -1197,6 +1247,11 @@ out_buf2:
 out_buf:
 	if (buf)
 		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf, phys);
+out_bedai:
+	if (sec_ibit)
+		clk_put(sec_ibit);
+	if (bedai)
+		put_device(&bedai->dev);
 out_dai:
 	if (dai)
 		put_device(&dai->dev);
