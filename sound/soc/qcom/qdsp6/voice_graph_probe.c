@@ -71,16 +71,17 @@
 #define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
 /*
- * In-band ceiling for a graph-open payload, from source:
- * qcom_glink_smem.c allocates SMEM_GLINK_NATIVE_XPRT_FIFO_0 as SZ_16K (16384 B);
- * qcom_glink_tx() rejects hlen + dlen >= tx_pipe->length with -EINVAL, where
- * hlen is struct glink_tx_data_req (16 B on the stack in __qcom_glink_send);
- * the GPR header is 24 B and apm_cmd_header_t is 16 B.  So the blob payload
- * must be <= 16384 - 1 - 16 - 24 - 16 = 16327 B.  rpmsg_trysend() (apr.c) also
- * needs a remote intent at least that large, so the practical limit can be
- * lower; the driver logs the transport failure if so.
+ * In-band per-packet ceiling.  The GLINK TX FIFO is SZ_16K and qcom_glink_tx()
+ * rejects hlen + dlen >= tx_pipe->length, but packet_router_send_svc_pkt() uses
+ * rpmsg_trysend(), which needs a remote intent at least as large as the packet.
+ * On this phone the GPR intents are 4 KiB: a 4,200 B open (RX full, 4,160 B blob)
+ * and a 4,272 B SET_CFG (cal 4,232 B) both returned -EBUSY, while 3,744 B opens
+ * and a 1,280 B SET_CFG were accepted (step-82 evidence mode6/9/10).  So the
+ * binding limit is GPR packet <= 4096 B, i.e. blob <= 4096 - 24 (GPR header) -
+ * 16 (apm_cmd_header_t) = 4056 B.  The 16,384 B FIFO is the transport ceiling,
+ * not the usable one.
  */
-#define VG_INBAND_MAX_BLOB			16327
+#define VG_INBAND_MAX_BLOB			4056
 
 static int mode;
 module_param(mode, int, 0444);
@@ -330,9 +331,58 @@ static int vg_graph_close(struct vg_probe *p, bool oob, dma_addr_t phys, u32 han
 	return vg_sg_cmd(p, APM_CMD_GRAPH_CLOSE, 0x103, sgs, n, "close");
 }
 
+static int vg_cal_chunk(struct vg_probe *p, u32 sgid, const u8 *data, u32 len)
+{
+	size_t off = 0;
+	int idx = 0, ret, status;
+
+	while (off < len) {
+		size_t clen = 0;
+
+		while (off + clen < len) {
+			u32 rsz;
+			size_t rl;
+
+			if (off + clen + 16 > len) {
+				dev_err(p->dev, "voice-graph-probe: cal sg %#x record "
+					"header at %zu runs past %u\n", sgid, off + clen, len);
+				return -EINVAL;
+			}
+			memcpy(&rsz, data + off + clen + 8, sizeof(rsz));
+			rl = ALIGN(16 + rsz, 8);
+			if (off + clen + rl > len) {
+				dev_err(p->dev, "voice-graph-probe: cal sg %#x record at "
+					"%zu size %zu runs past %u\n", sgid, off + clen, rl, len);
+				return -EINVAL;
+			}
+			if (clen + rl > VG_INBAND_MAX_BLOB)
+				break;
+			clen += rl;
+		}
+
+		if (!clen) {
+			dev_err(p->dev, "voice-graph-probe: cal sg %#x record at %zu "
+				"exceeds in-band limit %u\n", sgid, off,
+				VG_INBAND_MAX_BLOB);
+			return -E2BIG;
+		}
+
+		ret = vg_inband_cmd(p, APM_CMD_SET_CFG, 0x120 + idx,
+				    data + off, clen, "cal chunk");
+		if (ret)
+			return ret;
+		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
+		dev_info(p->dev, "voice-graph-probe: CAL sg %#x chunk %d %zu B status %#x\n",
+			 sgid, idx, clen, status);
+		off += clen;
+		idx++;
+	}
+	return 0;
+}
+
 static int vg_cal_send(struct vg_probe *p, const u32 *sgs, int n)
 {
-	int i, j, ret, status;
+	int i, j, ret;
 
 	for (i = 0; i < VG_CAL_NUM_SG; i++) {
 		bool wanted = false;
@@ -343,13 +393,10 @@ static int vg_cal_send(struct vg_probe *p, const u32 *sgs, int n)
 		if (!wanted)
 			continue;
 
-		ret = vg_inband_cmd(p, APM_CMD_SET_CFG, 0x107 + i,
-				    vg_cal_sg[i].data, vg_cal_sg[i].len, "cal");
+		ret = vg_cal_chunk(p, vg_cal_sg[i].sg_id,
+				   vg_cal_sg[i].data, vg_cal_sg[i].len);
 		if (ret)
 			return ret;
-		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
-		dev_info(p->dev, "voice-graph-probe: CAL sg %#x %u B status %#x\n",
-			 vg_cal_sg[i].sg_id, vg_cal_sg[i].len, status);
 	}
 	return 0;
 }
@@ -533,8 +580,16 @@ static int __init vg_init(void)
 		sgs = vg_rxtx_sg_id;
 		break;
 	case 9:
-		blob = vg_open_spf;
-		len = VG_OPEN_LEN;
+		/*
+		 * The 4,160 B full RX open exceeds the 4,056 B in-band limit
+		 * (4,200 B packet -> -EBUSY), so the sequence uses the 3,696 B
+		 * wire blob F0669 already got accepted.  It carries the five
+		 * sub-graphs and per-block control links, not the 464 B SCLU
+		 * cross-sub-graph records; those need OOB (F0670's fix) or a
+		 * smaller payload.
+		 */
+		blob = vg_wire_spf;
+		len = VG_WIRE_LEN;
 		nsg = VG_NUM_SG;
 		sgs = vg_sg_id;
 		break;
