@@ -1143,10 +1143,14 @@ static void vg_daemon_cleanup_locked(void)
 
 static int vg_daemon_start(u32 vsid)
 {
-	u8 *rx_buf = vgd.buf + VG_BUF_SIZE;
-	dma_addr_t rx_map = vgd.map_addr + VG_BUF_SIZE;
-	u8 *tx_buf = vgd.buf;
-	dma_addr_t tx_map = vgd.map_addr;
+	/* Step 87 (2): TX opens first, at the +8K slot the accepted RX open
+	 * has always used; RX then opens at the map base.  Only the slot
+	 * binding and the order of the two graphs change.
+	 */
+	u8 *tx_buf = vgd.buf + VG_BUF_SIZE;
+	dma_addr_t tx_map = vgd.map_addr + VG_BUF_SIZE;
+	u8 *rx_buf = vgd.buf;
+	dma_addr_t rx_map = vgd.map_addr;
 	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
 	const u32 cdma_cfg[3] = { 1, 4, 0x4 };
 	/* The endpoint media format mainline's DAI prepare sends
@@ -1167,37 +1171,84 @@ static int vg_daemon_start(u32 vsid)
 		goto out;
 	}
 
-	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
-	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
-			    VG_OPEN_LEN);
-	if (ret)
-		goto out;
-	status = vg_graph_status(vgd.p, APM_CMD_GRAPH_OPEN, "daemon RX open");
-	if (status) {
-		ret = -EIO;
-		goto out;
-	}
-	vgd.rx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
-		 vsid);
-
-	/* Step 87 (1): the stock order opens both hostless PCMs before either
-	 * pcm_start (PAL SessionAlsaVoice::start: pcm_open RX, pcm_open TX,
-	 * then pcm_start RX, pcm_start TX; each open is the graph's startup).
-	 * Only the TX open moves earlier; nothing else changes.
-	 */
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
 	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
 			    VG_TX_OPEN_LEN);
 	if (ret)
-		goto fail;
+		goto out;
 	status = vg_graph_status(vgd.p2, APM_CMD_GRAPH_OPEN, "daemon TX open");
+	if (status) {
+		ret = -EIO;
+		goto out;
+	}
+	vgd.tx_open = true;
+	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+
+	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
+	if (ret) {
+		ret = -EIO;
+		goto fail;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_CODEC_DMA_INTF_CFG, cdma_cfg, 3,
+				 "daemon TX codec-DMA intf cfg");
+	if (ret) {
+		ret = -EIO;
+		goto fail;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_MF_CFG, ep_mf, 3,
+				 "daemon TX hw-ep mf");
+	if (ret) {
+		ret = -EIO;
+		goto fail;
+	}
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR, ep_fs, 1,
+				 "daemon TX frame size factor");
+	if (ret) {
+		ret = -EIO;
+		goto fail;
+	}
+	ret = vg_daemon_register_vcpm(false);
+	if (ret) {
+		ret = -EIO;
+		goto fail;
+	}
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
+			       APM_CMD_GRAPH_PREPARE, 0x10a, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX prepare");
 	if (status) {
 		ret = -EIO;
 		goto fail;
 	}
-	vgd.tx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
+			       APM_CMD_GRAPH_START, 0x10b, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX start");
+	if (status) {
+		dev_info(vgd.p->dev, "voice-graph: TX START status %#x\n", status);
+		ret = -EIO;
+		goto fail;
+	}
+	dev_info(vgd.p->dev, "voice-graph: TX GRAPH STARTED status 0\n");
+
+	/* RX second: the same open at the map base, then its own sequence. */
+	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
+	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
+			    VG_OPEN_LEN);
+	if (ret)
+		goto fail;
+	status = vg_graph_status(vgd.p, APM_CMD_GRAPH_OPEN, "daemon RX open");
+	if (status) {
+		ret = -EIO;
+		goto fail;
+	}
+	vgd.rx_open = true;
+	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
+		 vsid);
 
 	ret = vg_vcpm_config_oob(vgd.p, rx_buf, rx_map, vgd.handle, vsid, false);
 	if (ret) {
@@ -1256,57 +1307,6 @@ static int vg_daemon_start(u32 vsid)
 		goto fail;
 	}
 	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
-
-	ret = vg_vcpm_config_oob(vgd.p2, tx_buf, tx_map, vgd.handle, vsid, true);
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_CODEC_DMA_INTF_CFG, cdma_cfg, 3,
-				 "daemon TX codec-DMA intf cfg");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_HW_EP_MF_CFG, ep_mf, 3,
-				 "daemon TX hw-ep mf");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-				 MODULE_IID_CODEC_DMA_SOURCE,
-				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR, ep_fs, 1,
-				 "daemon TX frame size factor");
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	ret = vg_daemon_register_vcpm(false);
-	if (ret) {
-		ret = -EIO;
-		goto fail;
-	}
-	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
-			       APM_CMD_GRAPH_PREPARE, 0x10a, vg_tx_sg_id,
-			       VG_TX_NUM_SG, "daemon TX prepare");
-	if (status) {
-		ret = -EIO;
-		goto fail;
-	}
-	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.handle,
-			       APM_CMD_GRAPH_START, 0x10b, vg_tx_sg_id,
-			       VG_TX_NUM_SG, "daemon TX start");
-	if (status) {
-		dev_info(vgd.p->dev, "voice-graph: TX START status %#x\n", status);
-		ret = -EIO;
-		goto fail;
-	}
-	dev_info(vgd.p->dev, "voice-graph: TX GRAPH STARTED status 0\n");
 	ret = 0;
 	goto out;
 
