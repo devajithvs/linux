@@ -32,8 +32,10 @@
  * mode=12 out of band, the full RX open (graph=0) or TX open (graph=1),
  *         then the stock cal as OOB SET_CFG (IID 4 VCPM entries filtered;
  *         AR_EBADPARAM 0x2), then close
- * mode=13 out of band, RX then TX as two graphs in stock order: each opens,
- *         takes the filtered stock cal, PREPARE, START, STOP, CLOSE
+ * mode=13 out of band, RX and TX as two graphs in stock order: RX opens,
+ *         takes the filtered cal, PREPARE and START, then TX does the same
+ *         while RX stays open; then both STOP and CLOSE.  Each graph has its
+ *         own mapped buffer, as stock's two hostless PCMs do.
  *
  * Modes 0-5 and 11-13 send out of band; F0670's SID fix is what makes the
  * ADSP's first read translate.  Modes 6-10 are in band.  Calibration is the stock VCCD
@@ -92,7 +94,7 @@
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence, 11=OOB RX+TX union, 12=OOB full open+cal, 13=OOB RX+TX open+cal+prepare+start+stop+close");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence, 11=OOB RX+TX union, 12=OOB full open+cal, 13=OOB stock order RX then TX open/cal/prepare/start, stop+close both");
 
 static int sg;
 module_param(sg, int, 0444);
@@ -632,86 +634,115 @@ close:
 	return ret ? ret : 0;
 }
 
-/* One graph, the stock call's own order: open, cal, prepare, start, stop,
- * close.  Every APM status is logged; a transport failure aborts the graph.
+/* Stock's own order (call-path.md section 1): RX opens, takes cal, prepares
+ * and starts; then TX opens, takes cal, prepares and starts while RX is still
+ * open; on call end both stop and close.  Each graph uses its own mapped
+ * buffer, like stock's two hostless PCMs, so the TX payload never overwrites
+ * the RX one.  A transport failure aborts to cleanup without further sends.
  */
-static int vg_oob_graph_sequence(struct vg_probe *p, u8 *buf,
-				 dma_addr_t map_addr, u32 handle,
-				 const u8 *blob, u32 len,
-				 const u32 *sgs, int n, const char *label)
+static int vg_oob_stock_sequence(struct vg_probe *p,
+				 u8 *rx_buf, dma_addr_t rx_map, u32 rx_handle,
+				 u8 *tx_buf, dma_addr_t tx_map, u32 tx_handle)
 {
-	int ret, status;
+	bool rx_open = false, tx_open = false;
+	int ret = 0, status;
 
-	dev_info(p->dev, "voice-graph-probe: %s: OOB open %u B at %#llx "
-		 "handle %#x, then cal, prepare, start, stop (%d sgs)\n",
-		 label, len, (unsigned long long)map_addr, handle, n);
-	memcpy(buf, blob, len);
-	ret = vg_graph_open(p, true, map_addr, handle, blob, len);
+	dev_info(p->dev, "voice-graph-probe: stock order: RX open/cal/prepare/"
+		 "start, then TX open/cal/prepare/start, then stop and close both\n");
+
+	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
+	ret = vg_graph_open(p, true, rx_map, rx_handle, vg_open_spf, VG_OPEN_LEN);
 	if (ret) {
-		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
-			label, ret);
+		dev_err(p->dev, "voice-graph-probe: RX open transport failed: %d\n",
+			ret);
 		return ret;
 	}
-	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "RX open");
 	if (status != 0) {
-		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x, "
-			 "no cal/prepare/start\n", label, status);
-		goto close;
+		dev_info(p->dev, "voice-graph-probe: RX OPEN REJECTED status %#x\n",
+			 status);
+		return 0;
 	}
-	dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+	rx_open = true;
+	dev_info(p->dev, "voice-graph-probe: RX OPEN ACCEPTED status 0\n");
 
-	ret = vg_cal_send_oob(p, buf, map_addr, handle, sgs, n);
-	if (ret) {
-		dev_err(p->dev, "voice-graph-probe: %s cal transport failed: %d\n",
-			label, ret);
-		goto close;
-	}
+	ret = vg_cal_send_oob(p, rx_buf, rx_map, rx_handle,
+			      vg_sg_id, VG_NUM_SG);
+	if (ret)
+		goto out;
 
-	status = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_PREPARE,
-			       0x104, sgs, n, "prepare");
+	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
+			       APM_CMD_GRAPH_PREPARE, 0x104,
+			       vg_sg_id, VG_NUM_SG, "RX prepare");
 	if (status != 0) {
-		dev_info(p->dev, "voice-graph-probe: %s PREPARE status %#x, "
-			 "no start\n", label, status);
-		goto close;
-	}
-
-	status = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_START,
-			       0x108, sgs, n, "start");
-	if (status == 0) {
-		dev_info(p->dev, "voice-graph-probe: %s GRAPH STARTED status 0\n",
-			 label);
-		vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_STOP,
-			      0x109, sgs, n, "stop");
+		dev_info(p->dev, "voice-graph-probe: RX PREPARE status %#x, "
+			 "no start\n", status);
 	} else {
-		dev_info(p->dev, "voice-graph-probe: %s START status %#x\n",
-			 label, status);
+		status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
+				       APM_CMD_GRAPH_START, 0x108,
+				       vg_sg_id, VG_NUM_SG, "RX start");
+		if (status == 0)
+			dev_info(p->dev, "voice-graph-probe: RX GRAPH STARTED "
+				 "status 0\n");
+		else
+			dev_info(p->dev, "voice-graph-probe: RX START status %#x\n",
+				 status);
 	}
 
-close:
-	ret = vg_oob_sg_cmd(p, buf, map_addr, handle, APM_CMD_GRAPH_CLOSE,
-			    0x103, sgs, n, "close");
+	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = vg_graph_open(p, true, tx_map, tx_handle, vg_tx_open_spf,
+			    VG_TX_OPEN_LEN);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: TX open transport failed: %d\n",
+			ret);
+		goto out;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "TX open");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: TX OPEN REJECTED status %#x\n",
+			 status);
+		goto out;
+	}
+	tx_open = true;
+	dev_info(p->dev, "voice-graph-probe: TX OPEN ACCEPTED status 0\n");
+
+	ret = vg_cal_send_oob(p, tx_buf, tx_map, tx_handle,
+			      vg_tx_sg_id, VG_TX_NUM_SG);
 	if (ret)
-		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
-			label, ret);
+		goto out;
+
+	status = vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle,
+			       APM_CMD_GRAPH_PREPARE, 0x10a,
+			       vg_tx_sg_id, VG_TX_NUM_SG, "TX prepare");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: TX PREPARE status %#x, "
+			 "no start\n", status);
+	} else {
+		status = vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle,
+				       APM_CMD_GRAPH_START, 0x10b,
+				       vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
+		if (status == 0)
+			dev_info(p->dev, "voice-graph-probe: TX GRAPH STARTED "
+				 "status 0\n");
+		else
+			dev_info(p->dev, "voice-graph-probe: TX START status %#x\n",
+				 status);
+	}
+
+out:
+	if (tx_open) {
+		vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_STOP,
+			      0x10c, vg_tx_sg_id, VG_TX_NUM_SG, "TX stop");
+		vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_CLOSE,
+			      0x10d, vg_tx_sg_id, VG_TX_NUM_SG, "TX close");
+	}
+	if (rx_open) {
+		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_STOP,
+			      0x10e, vg_sg_id, VG_NUM_SG, "RX stop");
+		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_CLOSE,
+			      0x10f, vg_sg_id, VG_NUM_SG, "RX close");
+	}
 	return ret;
-}
-
-/* Modes 12/13 share one map: after a graph closes the region is free, so the
- * next graph's payload is copied into the same buffer (stock opens RX then TX
- * as two graphs, call-path.md section 1).
- */
-static int vg_oob_both_sequences(struct vg_probe *p, u8 *buf,
-				 dma_addr_t map_addr, u32 handle)
-{
-	int ret;
-
-	ret = vg_oob_graph_sequence(p, buf, map_addr, handle, vg_open_spf,
-				    VG_OPEN_LEN, vg_sg_id, VG_NUM_SG, "RX");
-	if (ret)
-		return ret;
-	return vg_oob_graph_sequence(p, buf, map_addr, handle, vg_tx_open_spf,
-				     VG_TX_OPEN_LEN, vg_tx_sg_id, VG_TX_NUM_SG,
-				     "TX");
 }
 
 static int vg_sequence(struct vg_probe *p, const u8 *blob, u32 len,
@@ -788,11 +819,11 @@ static int __init vg_init(void)
 	struct platform_device *dai = NULL;
 	struct device_node *np;
 	struct device *gprdev;
-	u8 *buf = NULL;
-	dma_addr_t phys = 0;
-	dma_addr_t map_addr = 0;
+	u8 *buf = NULL, *buf2 = NULL;
+	dma_addr_t phys = 0, phys2 = 0;
+	dma_addr_t map_addr = 0, map_addr2 = 0;
 	int sid = -1;
-	u32 handle = 0;
+	u32 handle = 0, handle2 = 0;
 	u32 sgs_buf[VG_RXTX_NUM_SG];
 	const u32 *sgs = sgs_buf;
 	const u8 *blob;
@@ -950,6 +981,28 @@ static int __init vg_init(void)
 		ret = vg_map(p, map_addr, VG_BUF_SIZE, &handle);
 		if (ret)
 			goto out_buf;
+		if (mode == 13) {
+			/* Stock maps one buffer per hostless PCM; the TX
+			 * graph must not overwrite the still-open RX payload.
+			 */
+			buf2 = dma_alloc_coherent(&dai->dev, VG_BUF_SIZE,
+						  &phys2, GFP_KERNEL);
+			if (!buf2) {
+				dev_err(p->dev, "voice-graph-probe: second "
+					"dma_alloc_coherent failed\n");
+				ret = -ENOMEM;
+				goto out_map;
+			}
+			map_addr2 = (u64)phys2;
+			if (sid >= 0)
+				map_addr2 |= (u64)sid << 32;
+			dev_info(p->dev, "voice-graph-probe: TX dma=%pad "
+				 "map=%#llx\n", &phys2,
+				 (unsigned long long)map_addr2);
+			ret = vg_map(p, map_addr2, VG_BUF_SIZE, &handle2);
+			if (ret)
+				goto out_buf2;
+		}
 	} else {
 		dev_info(p->dev, "voice-graph-probe: mode=%d in-band blob=%u B "
 			 "limit=%u B\n", mode, len, VG_INBAND_MAX_BLOB);
@@ -998,7 +1051,8 @@ static int __init vg_init(void)
 		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
 					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
 	else if (mode == 13)
-		ret = vg_oob_both_sequences(p, buf, map_addr, handle);
+		ret = vg_oob_stock_sequence(p, buf, map_addr, handle,
+					    buf2, map_addr2, handle2);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
 	if (mode >= 6)
@@ -1036,8 +1090,13 @@ static int __init vg_init(void)
 	ret = 0;
 
 out_map:
+	if (oob && handle2)
+		vg_unmap(p, handle2);
 	if (oob && handle)
 		vg_unmap(p, handle);
+out_buf2:
+	if (buf2)
+		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf2, phys2);
 out_buf:
 	if (buf)
 		dma_free_coherent(&dai->dev, VG_BUF_SIZE, buf, phys);
