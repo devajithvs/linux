@@ -100,7 +100,7 @@
 #define MODULE_IID_I2S_SINK			0x4023
 #define MODULE_IID_CODEC_DMA_SOURCE		0x43af
 #define APM_SVC_ID				1
-#define VG_TIMEOUT				(5 * HZ)
+#define VG_TIMEOUT				(15 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
 /* One coherent allocation, one map handle: TX graph slot at +0, RX graph
  * slot at +8 K (the addresses every accepted open has used), and the VCPM
