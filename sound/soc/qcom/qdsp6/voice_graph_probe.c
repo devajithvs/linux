@@ -641,6 +641,7 @@ close:
  * the RX one.  A transport failure aborts to cleanup without further sends.
  */
 static int vg_oob_stock_sequence(struct vg_probe *p,
+				 struct vg_probe *p2,
 				 u8 *rx_buf, dma_addr_t rx_map, u32 rx_handle,
 				 u8 *tx_buf, dma_addr_t tx_map, u32 tx_handle)
 {
@@ -690,14 +691,14 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	}
 
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
-	ret = vg_graph_open(p, true, tx_map, tx_handle, vg_tx_open_spf,
+	ret = vg_graph_open(p2, true, tx_map, tx_handle, vg_tx_open_spf,
 			    VG_TX_OPEN_LEN);
 	if (ret) {
 		dev_err(p->dev, "voice-graph-probe: TX open transport failed: %d\n",
 			ret);
 		goto out;
 	}
-	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "TX open");
+	status = vg_graph_status(p2, APM_CMD_GRAPH_OPEN, "TX open");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: TX OPEN REJECTED status %#x\n",
 			 status);
@@ -706,19 +707,19 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 	tx_open = true;
 	dev_info(p->dev, "voice-graph-probe: TX OPEN ACCEPTED status 0\n");
 
-	ret = vg_cal_send_oob(p, tx_buf, tx_map, tx_handle,
+	ret = vg_cal_send_oob(p2, tx_buf, tx_map, tx_handle,
 			      vg_tx_sg_id, VG_TX_NUM_SG);
 	if (ret)
 		goto out;
 
-	status = vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle,
+	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
 			       APM_CMD_GRAPH_PREPARE, 0x10a,
 			       vg_tx_sg_id, VG_TX_NUM_SG, "TX prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: TX PREPARE status %#x, "
 			 "no start\n", status);
 	} else {
-		status = vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle,
+		status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
 				       APM_CMD_GRAPH_START, 0x10b,
 				       vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
 		if (status == 0)
@@ -731,9 +732,9 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 
 out:
 	if (tx_open) {
-		vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_STOP,
+		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_STOP,
 			      0x10c, vg_tx_sg_id, VG_TX_NUM_SG, "TX stop");
-		vg_oob_sg_cmd(p, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_CLOSE,
+		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_CLOSE,
 			      0x10d, vg_tx_sg_id, VG_TX_NUM_SG, "TX close");
 	}
 	if (rx_open) {
@@ -815,7 +816,7 @@ static int vg_graph_status(struct vg_probe *p, u32 opcode, const char *what)
 
 static int __init vg_init(void)
 {
-	struct vg_probe *p = NULL;
+	struct vg_probe *p = NULL, *p2 = NULL;
 	struct platform_device *dai = NULL;
 	struct device_node *np;
 	struct device *gprdev;
@@ -855,6 +856,25 @@ static int __init vg_init(void)
 	if (IS_ERR(p->port)) {
 		ret = PTR_ERR(p->port);
 		goto out_free;
+	}
+	if (mode == 13) {
+		/* Mainline gives every graph its own GPR port (q6apm.c:767);
+		 * the APM ties a graph to the client port, so TX must not
+		 * reuse RX's.
+		 */
+		p2 = kzalloc(sizeof(*p2), GFP_KERNEL);
+		if (!p2) {
+			ret = -ENOMEM;
+			goto out_port;
+		}
+		p2->dev = gprdev;
+		init_waitqueue_head(&p2->wait);
+		p2->port = gpr_alloc_port(to_apr_device(gprdev), gprdev,
+					  vg_cb, p2);
+		if (IS_ERR(p2->port)) {
+			ret = PTR_ERR(p2->port);
+			goto out_p2;
+		}
 	}
 
 	switch (mode) {
@@ -999,7 +1019,7 @@ static int __init vg_init(void)
 			dev_info(p->dev, "voice-graph-probe: TX dma=%pad "
 				 "map=%#llx\n", &phys2,
 				 (unsigned long long)map_addr2);
-			ret = vg_map(p, map_addr2, VG_BUF_SIZE, &handle2);
+			ret = vg_map(p2, map_addr2, VG_BUF_SIZE, &handle2);
 			if (ret)
 				goto out_buf2;
 		}
@@ -1051,7 +1071,7 @@ static int __init vg_init(void)
 		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
 					  sgs, nsg, graph == 1 ? "TX OOB" : "RX OOB");
 	else if (mode == 13)
-		ret = vg_oob_stock_sequence(p, buf, map_addr, handle,
+		ret = vg_oob_stock_sequence(p, p2, buf, map_addr, handle,
 					    buf2, map_addr2, handle2);
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
@@ -1091,7 +1111,7 @@ static int __init vg_init(void)
 
 out_map:
 	if (oob && handle2)
-		vg_unmap(p, handle2);
+		vg_unmap(p2, handle2);
 	if (oob && handle)
 		vg_unmap(p, handle);
 out_buf2:
@@ -1103,6 +1123,12 @@ out_buf:
 out_dai:
 	if (dai)
 		put_device(&dai->dev);
+out_p2:
+	if (p2) {
+		if (!IS_ERR_OR_NULL(p2->port))
+			gpr_free_port(p2->port);
+		kfree(p2);
+	}
 out_port:
 	gpr_free_port(p->port);
 out_free:
