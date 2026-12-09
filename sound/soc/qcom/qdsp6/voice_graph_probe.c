@@ -70,6 +70,7 @@
 #include "voice_tx_blob.h"
 #include "voice_rxtx_blob.h"
 #include "voice_cal_blob.h"
+#include "voice_vcpm_blob.h"
 
 #define APM_CMD_GRAPH_OPEN			0x01001000
 #define APM_CMD_GRAPH_PREPARE			0x01001001
@@ -77,6 +78,8 @@
 #define APM_CMD_GRAPH_STOP			0x01001003
 #define APM_CMD_GRAPH_CLOSE			0x01001004
 #define APM_CMD_SET_CFG				0x01001006
+#define APM_CMD_REGISTER_CFG			0x01001008
+#define APM_CMD_DEREGISTER_CFG			0x01001009
 #define APM_CMD_SHARED_MEM_MAP_REGIONS		0x0100100C
 #define APM_CMD_SHARED_MEM_UNMAP_REGIONS	0x0100100D
 #define APM_CMD_GET_SPF_STATE			0x01001021
@@ -1003,6 +1006,12 @@ struct vg_daemon {
 	dma_addr_t map_addr;
 	u32 handle;
 	size_t map_size;
+	u8 *vcpm_buf;
+	dma_addr_t vcpm_phys;
+	dma_addr_t vcpm_addr;
+	u32 vcpm_handle;
+	size_t vcpm_size;
+	u32 rx_vcpm_reg, tx_vcpm_reg;
 	struct clk *clk;
 	struct mutex lock;
 	bool rx_open, tx_open, voted;
@@ -1011,12 +1020,95 @@ struct vg_daemon {
 static struct vg_daemon vgd;
 static struct dentry *vgd_dir;
 
+static size_t vg_vcpm_slot(int i)
+{
+	size_t off = 0;
+	int j;
+
+	for (j = 0; j < i; j++)
+		off += vg_vcpm_sg[j].len;
+	return off;
+}
+
+/* GSL's per-sub-graph persistent calibration transport: the rebuilt VCPM
+ * table is in mapped shared memory and APM_CMD_REGISTER_CFG (0x01001008)
+ * points the APM at it, before GRAPH_PREPARE (gsl_graph.c:1107-1140).
+ * REGISTER_SHARED_CFG (0x0100100A) is the separate global-persistent path,
+ * not this table.
+ */
+static int vg_daemon_cfg_cmd(struct vg_probe *p, u32 opcode, dma_addr_t addr,
+			     u32 handle, u32 len, const char *what)
+{
+	struct vg_cmd_hdr hdr = {
+		.lsw = lower_32_bits(addr),
+		.msw = upper_32_bits(addr),
+		.handle = handle,
+		.size = len,
+	};
+	int ret, status;
+
+	ret = vg_send(p, opcode, opcode + 0x1000, &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
+	status = vg_graph_status(p, opcode, what);
+	dev_info(p->dev, "voice-graph: %s %u B status %#x\n", what, len, status);
+	return status;
+}
+
+static int vg_daemon_register_vcpm(bool rx)
+{
+	struct vg_probe *p = rx ? vgd.p : vgd.p2;
+	const u32 *sgs = rx ? vg_sg_id : vg_tx_sg_id;
+	int n = rx ? VG_NUM_SG : VG_TX_NUM_SG;
+	u32 *reg = rx ? &vgd.rx_vcpm_reg : &vgd.tx_vcpm_reg;
+	int i, j, ret;
+
+	*reg = 0;
+	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+		size_t slot = vg_vcpm_slot(i);
+		u32 len = vg_vcpm_sg[i].len;
+		bool wanted = false;
+
+		for (j = 0; j < n; j++)
+			if (vg_vcpm_sg[i].sg_id == sgs[j])
+				wanted = true;
+		if (!wanted)
+			continue;
+		memcpy(vgd.vcpm_buf + slot, vg_vcpm_sg[i].data, len);
+		ret = vg_daemon_cfg_cmd(p, APM_CMD_REGISTER_CFG,
+					vgd.vcpm_addr + slot, vgd.vcpm_handle,
+					len, "VCPM register");
+		if (ret)
+			return ret;
+		*reg |= BIT(i);
+	}
+	return 0;
+}
+
+static void vg_daemon_deregister_vcpm(bool rx)
+{
+	struct vg_probe *p = rx ? vgd.p : vgd.p2;
+	u32 *reg = rx ? &vgd.rx_vcpm_reg : &vgd.tx_vcpm_reg;
+	int i;
+
+	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+		if (!(*reg & BIT(i)))
+			continue;
+		vg_daemon_cfg_cmd(p, APM_CMD_DEREGISTER_CFG,
+				  vgd.vcpm_addr + vg_vcpm_slot(i),
+				  vgd.vcpm_handle, vg_vcpm_sg[i].len,
+				  "VCPM deregister");
+	}
+	*reg = 0;
+}
+
 static void vg_daemon_cleanup_locked(void)
 {
 	if (vgd.tx_open) {
 		vg_oob_sg_cmd(vgd.p2, vgd.buf, vgd.map_addr, vgd.handle,
 			      APM_CMD_GRAPH_STOP, 0x10c, vg_tx_sg_id,
 			      VG_TX_NUM_SG, "daemon TX stop");
+		vg_daemon_deregister_vcpm(false);
 		vg_oob_sg_cmd(vgd.p2, vgd.buf, vgd.map_addr, vgd.handle,
 			      APM_CMD_GRAPH_CLOSE, 0x10d, vg_tx_sg_id,
 			      VG_TX_NUM_SG, "daemon TX close");
@@ -1027,6 +1119,7 @@ static void vg_daemon_cleanup_locked(void)
 			      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
 			      APM_CMD_GRAPH_STOP, 0x10e, vg_sg_id,
 			      VG_NUM_SG, "daemon RX stop");
+		vg_daemon_deregister_vcpm(true);
 		vg_oob_sg_cmd(vgd.p, vgd.buf + VG_BUF_SIZE,
 			      vgd.map_addr + VG_BUF_SIZE, vgd.handle,
 			      APM_CMD_GRAPH_CLOSE, 0x10f, vg_sg_id,
@@ -1084,8 +1177,7 @@ static int vg_daemon_start(u32 vsid)
 		ret = -EIO;
 		goto fail;
 	}
-	ret = vg_cal_send_oob(vgd.p, rx_buf, rx_map, vgd.handle,
-			      vg_sg_id, VG_NUM_SG);
+	ret = vg_daemon_register_vcpm(true);
 	if (ret) {
 		ret = -EIO;
 		goto fail;
@@ -1142,8 +1234,7 @@ static int vg_daemon_start(u32 vsid)
 		ret = -EIO;
 		goto fail;
 	}
-	ret = vg_cal_send_oob(vgd.p2, tx_buf, tx_map, vgd.handle,
-			      vg_tx_sg_id, VG_TX_NUM_SG);
+	ret = vg_daemon_register_vcpm(false);
 	if (ret) {
 		ret = -EIO;
 		goto fail;
@@ -1277,12 +1368,28 @@ static int vg_daemon_init(void)
 	if (ret)
 		goto err_buf;
 
+	/* The VCPM tables live in a separate map: the two 8 K graph slots stay
+	 * the addresses every accepted open has used. */
+	vgd.vcpm_size = ALIGN(VG_VCPM_TOTAL, 4096);
+	vgd.vcpm_buf = dma_alloc_coherent(&vgd.dai->dev, vgd.vcpm_size,
+					  &vgd.vcpm_phys, GFP_KERNEL);
+	if (!vgd.vcpm_buf) {
+		ret = -ENOMEM;
+		goto err_map;
+	}
+	vgd.vcpm_addr = (u64)vgd.vcpm_phys;
+	if (sid >= 0)
+		vgd.vcpm_addr |= (u64)sid << 32;
+	ret = vg_map(vgd.p, vgd.vcpm_addr, vgd.vcpm_size, &vgd.vcpm_handle);
+	if (ret)
+		goto err_vcpm_buf;
+
 	np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-lpass-dais");
 	vgd.bedai = np ? of_find_device_by_node(np) : NULL;
 	of_node_put(np);
 	if (!vgd.bedai) {
 		ret = -ENODEV;
-		goto err_map;
+		goto err_vcpm_buf;
 	}
 	vgd.clk = clk_get(&vgd.bedai->dev, "sec-mi2s-ibit");
 	if (IS_ERR(vgd.clk)) {
@@ -1301,8 +1408,10 @@ static int vg_daemon_init(void)
 	debugfs_create_file("control", 0600, vgd_dir, NULL, &vg_daemon_fops);
 
 	dev_info(vgd.p->dev, "voice-graph: daemon ready: map %#llx size %zu "
-		 "sid %d, control /sys/kernel/debug/voice_graph_probe/control\n",
-		 (unsigned long long)vgd.map_addr, vgd.map_size, sid);
+		 "sid %d, vcpm map %#llx size %zu, control "
+		 "/sys/kernel/debug/voice_graph_probe/control\n",
+		 (unsigned long long)vgd.map_addr, vgd.map_size, sid,
+		 (unsigned long long)vgd.vcpm_addr, vgd.vcpm_size);
 	return 0;
 
 err_clk:
@@ -1312,6 +1421,15 @@ err_bedai:
 	if (vgd.bedai)
 		put_device(&vgd.bedai->dev);
 	vgd.bedai = NULL;
+err_vcpm_buf:
+	if (vgd.vcpm_handle) {
+		vg_unmap(vgd.p, vgd.vcpm_handle);
+		vgd.vcpm_handle = 0;
+	}
+	if (vgd.vcpm_buf)
+		dma_free_coherent(&vgd.dai->dev, vgd.vcpm_size, vgd.vcpm_buf,
+				  vgd.vcpm_phys);
+	vgd.vcpm_buf = NULL;
 err_map:
 	if (vgd.handle)
 		vg_unmap(vgd.p, vgd.handle);
@@ -1357,6 +1475,16 @@ static void vg_daemon_exit(void)
 		dev_info(vgd.p->dev, "voice-graph: daemon unmap status %#x\n",
 			 status);
 	}
+	if (vgd.vcpm_handle && vgd.p) {
+		vg_unmap(vgd.p, vgd.vcpm_handle);
+		status = vg_graph_status(vgd.p, APM_CMD_SHARED_MEM_UNMAP_REGIONS,
+					"daemon vcpm unmap");
+		dev_info(vgd.p->dev, "voice-graph: daemon vcpm unmap status %#x\n",
+			 status);
+	}
+	if (vgd.vcpm_buf)
+		dma_free_coherent(&vgd.dai->dev, vgd.vcpm_size, vgd.vcpm_buf,
+				  vgd.vcpm_phys);
 	if (vgd.buf)
 		dma_free_coherent(&vgd.dai->dev, vgd.map_size, vgd.buf, vgd.phys);
 	if (vgd.clk)
