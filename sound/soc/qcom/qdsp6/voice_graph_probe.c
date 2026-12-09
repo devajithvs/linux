@@ -27,9 +27,13 @@
  *         then STOP and CLOSE
  * mode=9  the same sequence for the RX graph only (stock's first graph)
  * mode=10 the same sequence for the TX graph only
+ * mode=11 out of band, the RX+TX union open + close, with F0670's fix: the
+ *         map address carries the q6apm-dais SID word (address | sid << 32)
+ * mode=12 out of band, the full RX open, then the stock cal as OOB SET_CFG
+ *         (IID 4 VCPM entries filtered; AR_EBADPARAM 0x2), then close
  *
- * No mode sends out of band: every OOB open of this payload resets the SoC
- * below the AP (F0651/F0655/F0667/F0669).  Calibration is the stock VCCD
+ * Modes 0-5 and 11-12 send out of band; F0670's SID fix is what makes the
+ * ADSP's first read translate.  Modes 6-10 are in band.  Calibration is the stock VCCD
  * default-CKV parameter list (scripts/audioreach_voice_cal.py); GSL's own
  * transport for it is shared memory, which is why it is converted to
  * APM_CMD_SET_CFG here.
@@ -85,7 +89,7 @@
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence");
+MODULE_PARM_DESC(mode, "0=oob raw, 1=oob wire, 2=oob wire one sg, 3=inband wire, 4=oob full stock open, 5=map+GET_SPF_STATE+unmap, 6=inband TX full open, 7=inband RX+TX one open, 8=RX+TX open+cal+prepare+start, 9=RX sequence, 10=TX sequence, 11=OOB RX+TX union, 12=OOB RX full open+cal");
 
 static int sg;
 module_param(sg, int, 0444);
@@ -380,6 +384,88 @@ static int vg_cal_chunk(struct vg_probe *p, u32 sgid, const u8 *data, u32 len)
 	return 0;
 }
 
+static int vg_dai_sid(struct device *dev)
+{
+	struct of_phandle_args args;
+	int ret;
+
+	ret = of_parse_phandle_with_fixed_args(dev->of_node, "iommus", 1, 0, &args);
+	if (ret)
+		return -1;
+	ret = args.args[0] & 0xF;	/* SID_MASK_DEFAULT, q6apm-dai.c:37 */
+	of_node_put(args.np);
+	return ret;
+}
+
+static int vg_cal_send_oob(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
+			   u32 handle, const u32 *sgs, int n)
+{
+	int i, j, ret, status;
+
+	for (i = 0; i < VG_CAL_NUM_SG; i++) {
+		bool wanted = false;
+		u32 src = 0, dst = 0, skipped = 0;
+		const u8 *data = vg_cal_sg[i].data;
+		u32 len = vg_cal_sg[i].len;
+
+		for (j = 0; j < n; j++)
+			if (vg_cal_sg[i].sg_id == sgs[j])
+				wanted = true;
+		if (!wanted)
+			continue;
+
+		/*
+		 * The flat record list from ACDB starts with VCPM cal entries
+		 * addressed to IID 4 (e.g. 0x080011ae CLK_CTRL).  Those are not
+		 * module SET_CFG parameters: GSL sends them inside the VCPM
+		 * calibration table (VCPM_PARAM_ID_CAL_TABLE 0x08001163) via
+		 * REGISTER_SHARED_CFG.  Sending one as SET_CFG returns
+		 * AR_EBADPARAM (0x2, mode 10).  Filter IID 4 out and send the
+		 * module parameters; the VCPM table is a separate payload.
+		 */
+		while (src < len) {
+			u32 miid, rsz;
+			size_t rl;
+
+			if (src + 16 > len)
+				return -EINVAL;
+			memcpy(&miid, data + src, sizeof(miid));
+			memcpy(&rsz, data + src + 8, sizeof(rsz));
+			rl = ALIGN(16 + rsz, 8);
+			if (src + rl > len)
+				return -EINVAL;
+			if (miid == 4) {
+				skipped++;
+			} else {
+				memcpy(buf + dst, data + src, rl);
+				dst += rl;
+			}
+			src += rl;
+		}
+		if (!dst) {
+			dev_info(p->dev, "voice-graph-probe: CAL sg %#x only VCPM "
+				 "entries, skipped %u\n", vg_cal_sg[i].sg_id, skipped);
+			continue;
+		}
+
+		struct vg_cmd_hdr hdr = {
+			.lsw = lower_32_bits(map_addr),
+			.msw = upper_32_bits(map_addr),
+			.handle = handle,
+			.size = dst,
+		};
+
+		ret = vg_send(p, APM_CMD_SET_CFG, 0x130 + i, &hdr, sizeof(hdr));
+		if (ret)
+			return ret;
+		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
+		dev_info(p->dev, "voice-graph-probe: CAL OOB sg %#x %u B "
+			 "(skipped %u VCPM) status %#x\n",
+			 vg_cal_sg[i].sg_id, dst, skipped, status);
+	}
+	return 0;
+}
+
 static int vg_cal_send(struct vg_probe *p, const u32 *sgs, int n)
 {
 	int i, j, ret;
@@ -426,6 +512,79 @@ static int vg_open_only(struct vg_probe *p, const u8 *blob, u32 len,
 		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
 			label, ret);
 	return ret ? ret : status;
+}
+
+static int vg_open_only_oob(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
+			    u32 handle, const u8 *blob, u32 len,
+			    const u32 *sgs, int n, const char *label)
+{
+	int ret, status;
+
+	dev_info(p->dev, "voice-graph-probe: %s: OOB open %u B at %#llx "
+		 "handle %#x, %d sgs\n", label, len,
+		 (unsigned long long)map_addr, handle, n);
+	memcpy(buf, blob, len);
+	ret = vg_graph_open(p, true, map_addr, handle, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
+			label, ret);
+		return ret;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status == 0)
+		dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+	else
+		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x\n",
+			 label, status);
+
+	ret = vg_graph_close(p, true, map_addr, handle, buf, sgs, n);
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
+			label, ret);
+	else
+		dev_info(p->dev, "voice-graph-probe: %s CLOSE status %#x\n", label,
+			 vg_graph_status(p, APM_CMD_GRAPH_CLOSE, "close"));
+	return ret ? ret : status;
+}
+
+static int vg_oob_cal_sequence(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
+			       u32 handle, const u8 *blob, u32 len,
+			       const u32 *sgs, int n, const char *label)
+{
+	int ret, status;
+
+	dev_info(p->dev, "voice-graph-probe: %s: OOB open %u B at %#llx "
+		 "handle %#x, then OOB cal (%d sgs)\n", label, len,
+		 (unsigned long long)map_addr, handle, n);
+	memcpy(buf, blob, len);
+	ret = vg_graph_open(p, true, map_addr, handle, blob, len);
+	if (ret) {
+		dev_err(p->dev, "voice-graph-probe: %s open transport failed: %d\n",
+			label, ret);
+		return ret;
+	}
+	status = vg_graph_status(p, APM_CMD_GRAPH_OPEN, "open");
+	if (status != 0) {
+		dev_info(p->dev, "voice-graph-probe: %s OPEN REJECTED status %#x, "
+			 "no cal\n", label, status);
+		goto close;
+	}
+	dev_info(p->dev, "voice-graph-probe: %s OPEN ACCEPTED status 0\n", label);
+
+	ret = vg_cal_send_oob(p, buf, map_addr, handle, sgs, n);
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s cal transport failed: %d\n",
+			label, ret);
+
+close:
+	ret = vg_graph_close(p, true, map_addr, handle, buf, sgs, n);
+	if (ret)
+		dev_err(p->dev, "voice-graph-probe: %s close transport failed: %d\n",
+			label, ret);
+	else
+		dev_info(p->dev, "voice-graph-probe: %s CLOSE status %#x\n", label,
+			 vg_graph_status(p, APM_CMD_GRAPH_CLOSE, "close"));
+	return ret ? ret : 0;
 }
 
 static int vg_sequence(struct vg_probe *p, const u8 *blob, u32 len,
@@ -504,6 +663,8 @@ static int __init vg_init(void)
 	struct device *gprdev;
 	u8 *buf = NULL;
 	dma_addr_t phys = 0;
+	dma_addr_t map_addr = 0;
+	int sid = -1;
 	u32 handle = 0;
 	u32 sgs_buf[VG_RXTX_NUM_SG];
 	const u32 *sgs = sgs_buf;
@@ -512,7 +673,7 @@ static int __init vg_init(void)
 	bool oob;
 	int nsg, i, ret, status;
 
-	if (mode < 0 || mode > 10)
+	if (mode < 0 || mode > 12)
 		return -EINVAL;
 	if (mode == 2 && (sg < 0 || sg >= VG_NUM_SG))
 		return -EINVAL;
@@ -593,6 +754,18 @@ static int __init vg_init(void)
 		nsg = VG_NUM_SG;
 		sgs = vg_sg_id;
 		break;
+	case 11:
+		blob = vg_rxtx_open_spf;
+		len = VG_RXTX_OPEN_LEN;
+		nsg = VG_RXTX_NUM_SG;
+		sgs = vg_rxtx_sg_id;
+		break;
+	case 12:
+		blob = vg_open_spf;
+		len = VG_OPEN_LEN;
+		nsg = VG_NUM_SG;
+		sgs = vg_sg_id;
+		break;
 	default: /* mode 1 */
 		blob = vg_wire_spf;
 		len = VG_WIRE_LEN;
@@ -602,7 +775,7 @@ static int __init vg_init(void)
 		break;
 	}
 
-	oob = mode <= 5 && mode != 3;
+	oob = (mode <= 5 && mode != 3) || mode == 11 || mode == 12;
 	if (oob) {
 		np = of_find_compatible_node(NULL, NULL, "qcom,q6apm-dais");
 		if (!np) {
@@ -623,10 +796,15 @@ static int __init vg_init(void)
 			ret = -ENOMEM;
 			goto out_dai;
 		}
-		dev_info(p->dev, "voice-graph-probe: mode=%d blob=%u B phys=%pad\n",
-			 mode, len, &phys);
+		sid = vg_dai_sid(&dai->dev);
+		map_addr = (u64)phys;
+		if (sid >= 0)
+			map_addr |= (u64)sid << 32;
+		dev_info(p->dev, "voice-graph-probe: mode=%d blob=%u B dma=%pad "
+			 "map=%#llx sid=%d\n", mode, len, &phys,
+			 (unsigned long long)map_addr, sid);
 		memcpy(buf, blob, len);
-		ret = vg_map(p, phys, VG_BUF_SIZE, &handle);
+		ret = vg_map(p, map_addr, VG_BUF_SIZE, &handle);
 		if (ret)
 			goto out_buf;
 	} else {
@@ -670,12 +848,18 @@ static int __init vg_init(void)
 		ret = vg_sequence(p, blob, len, sgs, nsg, "RX");
 	else if (mode == 10)
 		ret = vg_sequence(p, blob, len, sgs, nsg, "TX");
+	else if (mode == 11)
+		ret = vg_open_only_oob(p, buf, map_addr, handle, blob, len,
+				       sgs, nsg, "RX+TX OOB");
+	else if (mode == 12)
+		ret = vg_oob_cal_sequence(p, buf, map_addr, handle, blob, len,
+					  sgs, nsg, "RX OOB");
 	else
 		ret = 1; /* modes 0-4 take the legacy open/close path below */
 	if (mode >= 6)
-		goto out_buf;
+		goto out_map;
 
-	ret = vg_graph_open(p, oob, phys, handle, blob, len);
+	ret = vg_graph_open(p, oob, map_addr, handle, blob, len);
 	if (ret) {
 		dev_err(p->dev, "voice-graph-probe: graph open transport failed: %d\n", ret);
 		goto out_map;
@@ -687,7 +871,7 @@ static int __init vg_init(void)
 	else
 		dev_info(p->dev, "voice-graph-probe: OPEN REJECTED status %#x\n", status);
 
-	ret = vg_graph_close(p, oob, phys, handle, buf, sgs, nsg);
+	ret = vg_graph_close(p, oob, map_addr, handle, buf, sgs, nsg);
 	if (ret) {
 		dev_err(p->dev, "voice-graph-probe: graph close transport failed: %d\n", ret);
 		goto out_map;
