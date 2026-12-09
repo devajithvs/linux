@@ -1294,6 +1294,19 @@ static int vg_daemon_start(u32 vsid)
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
 	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
 			    VG_TX_OPEN_LEN);
+	if (ret == -ETIMEDOUT) {
+		/* The open is still pending in the APM.  Sending the RX VSID
+		 * SET_CFG now would reach the VCPM proxy merge with the TX
+		 * manager's list still NULL -- the F0680 null write.  Send no
+		 * SET_CFG at all; tear RX down exactly as a stop does and fail,
+		 * so the owner hears nothing instead of a half graph.
+		 */
+		dev_err(vgd.p2->dev,
+			"voice-graph: TX open unanswered; aborting start without any VSID config\n");
+		ret = -ETIMEDOUT;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
 	if (ret) {
 		dev_err(vgd.p2->dev, "voice-graph: daemon TX open transport failed: %d; RX continues\n",
 			ret);
