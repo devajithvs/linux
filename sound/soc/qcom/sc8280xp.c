@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/string.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -23,6 +24,8 @@ struct sc8280xp_snd_data {
 	struct snd_soc_jack dp_jack[8];
 	bool jack_setup;
 	bool voice_capture_power;
+	bool voice_capture_bus;
+	struct snd_soc_pcm_runtime *voice_tx_rtd;
 };
 
 /*
@@ -32,10 +35,89 @@ struct sc8280xp_snd_data {
  * LPASS TX macro; DAPM powers that route only when a capture stream is
  * active, and the voice-graph daemon drives the ADSP directly with no ASoC
  * stream (F0674: the TX graph opens, configures and prepares, GRAPH_START is
- * AR_EFAILED, and every route widget stays Off).  Force the route's supplies
- * on and sync DAPM; writing 0 releases them.  A pin missing on another card
- * is warned and skipped.
+ * AR_EFAILED, and every route widget stays Off).  F0675 showed that
+ * force-enabling the route's supplies powers only those supplies.
+ *
+ * So the control does what a capture PCM open does: it applies the board
+ * UCM's "Mic" EnableSequence to the card's own controls and sends the WCD
+ * Capture link's capture stream start event, which makes DAPM power the whole
+ * AMIC1/AMIC3 -> ADC1/ADC2 -> DEC0/DEC1 -> TX_AIF1 CAP -> TX_AIF1 Capture
+ * path.  Writing 0 stops the stream and releases the route.  A control
+ * missing on another card is warned and skipped.
  */
+struct sc8280xp_voice_ctl {
+	const char *name;
+	unsigned int value;
+};
+
+/*
+ * The board UCM's "Mic" EnableSequence (HiFi.conf), the route the working
+ * arecord sets.  Enum values are the item indices: TX DECx MUX SWR_MIC = 1,
+ * TX SMIC MUX0 SWR_MIC4 = 5, TX SMIC MUX1 SWR_MIC0 = 1, ADC2 MUX INP3 = 1.
+ */
+static const struct sc8280xp_voice_ctl sc8280xp_voice_capture_route[] = {
+	{ "ADC1 Switch", 1 },
+	{ "ADC1_MIXER Switch", 1 },
+	{ "ADC2 MUX", 1 },		/* INP3: AMIC3 */
+	{ "ADC2 Switch", 1 },
+	{ "ADC2_MIXER Switch", 1 },
+	{ "ADC1 Volume", 6 },
+	{ "ADC2 Volume", 6 },
+	{ "TX DEC0 MUX", 1 },		/* SWR_MIC */
+	{ "TX SMIC MUX0", 5 },		/* SWR_MIC4 */
+	{ "TX_AIF1_CAP Mixer DEC0", 1 },
+	{ "TX DEC1 MUX", 1 },		/* SWR_MIC */
+	{ "TX SMIC MUX1", 1 },		/* SWR_MIC0 */
+	{ "TX_AIF1_CAP Mixer DEC1", 1 },
+	{ "TX_DEC0 Volume", 84 },
+	{ "TX_DEC1 Volume", 84 },
+	{ "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1 },
+};
+
+/* The UCM "Mic" DisableSequence's routing half; volumes are left alone. */
+static const struct sc8280xp_voice_ctl sc8280xp_voice_capture_release[] = {
+	{ "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 0 },
+	{ "TX_AIF1_CAP Mixer DEC1", 0 },
+	{ "TX SMIC MUX1", 0 },
+	{ "TX DEC1 MUX", 0 },
+	{ "TX_AIF1_CAP Mixer DEC0", 0 },
+	{ "TX SMIC MUX0", 0 },
+	{ "TX DEC0 MUX", 0 },
+	{ "ADC2_MIXER Switch", 0 },
+	{ "ADC2 Switch", 0 },
+	{ "ADC1_MIXER Switch", 0 },
+	{ "ADC1 Switch", 0 },
+};
+
+static void sc8280xp_voice_apply_route(struct snd_soc_card *card,
+				       const struct sc8280xp_voice_ctl *route,
+				       size_t count)
+{
+	struct snd_ctl_elem_value uctl;
+	struct snd_kcontrol *kctl;
+	size_t i;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		kctl = snd_soc_card_get_kcontrol(card, route[i].name);
+		if (!kctl || !kctl->put) {
+			dev_warn(card->dev, "voice capture: no control '%s'\n",
+				 route[i].name);
+			continue;
+		}
+
+		memset(&uctl, 0, sizeof(uctl));
+		uctl.id = kctl->id;
+		uctl.value.integer.value[0] = route[i].value;
+		uctl.value.enumerated.item[0] = route[i].value;
+
+		ret = kctl->put(kctl, &uctl);
+		if (ret < 0)
+			dev_warn(card->dev, "voice capture: '%s' = %u: %d\n",
+				 route[i].name, route[i].value, ret);
+	}
+}
+
 static int sc8280xp_voice_capture_power_get(struct snd_kcontrol *kcontrol,
 					    struct snd_ctl_elem_value *ucontrol)
 {
@@ -86,39 +168,61 @@ static int sc8280xp_voice_capture_power_bus(bool on)
 	return 0;
 }
 
+static void sc8280xp_voice_capture_bus_release(struct sc8280xp_snd_data *data)
+{
+	if (!data->voice_capture_bus)
+		return;
+
+	sc8280xp_voice_capture_power_bus(false);
+	data->voice_capture_bus = false;
+}
+
 static int sc8280xp_voice_capture_power_put(struct snd_kcontrol *kcontrol,
 					    struct snd_ctl_elem_value *ucontrol)
 {
-	static const char * const pins[] = {
-		"TX_MCLK", "TX_SWR_CLK", "MIC BIAS1", "ADC1",
-	};
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
 	bool on = ucontrol->value.integer.value[0];
-	int i, ret = 0, bus_ret;
+	int bus_ret;
 
 	if (on == data->voice_capture_power)
 		return 0;
 
 	if (on) {
 		bus_ret = sc8280xp_voice_capture_power_bus(true);
-		if (bus_ret && bus_ret != -ENODEV)
+		if (!bus_ret) {
+			data->voice_capture_bus = true;
+		} else if (bus_ret != -ENODEV) {
 			dev_warn(card->dev, "voice capture bus power: %d\n",
 				 bus_ret);
+		}
+
+		sc8280xp_voice_apply_route(card, sc8280xp_voice_capture_route,
+					   ARRAY_SIZE(sc8280xp_voice_capture_route));
+
+		if (!data->voice_tx_rtd) {
+			dev_warn(card->dev,
+				 "voice capture: no WCD Capture link\n");
+			sc8280xp_voice_capture_bus_release(data);
+			return -ENODEV;
+		}
+
+		snd_soc_dapm_stream_event(data->voice_tx_rtd,
+					  SNDRV_PCM_STREAM_CAPTURE,
+					  SND_SOC_DAPM_STREAM_START);
+		data->voice_capture_power = true;
+
+		return 1;
 	}
-	for (i = 0; i < ARRAY_SIZE(pins); i++) {
-		if (on)
-			ret = snd_soc_dapm_force_enable_pin(card->dapm, pins[i]);
-		else
-			ret = snd_soc_dapm_disable_pin(card->dapm, pins[i]);
-		if (ret)
-			dev_warn(card->dev, "voice capture pin %s: %d\n",
-				 pins[i], ret);
-	}
-	snd_soc_dapm_sync(card->dapm);
-	if (!on)
-		sc8280xp_voice_capture_power_bus(false);
-	data->voice_capture_power = on;
+
+	if (data->voice_tx_rtd)
+		snd_soc_dapm_stream_event(data->voice_tx_rtd,
+					  SNDRV_PCM_STREAM_CAPTURE,
+					  SND_SOC_DAPM_STREAM_STOP);
+	sc8280xp_voice_apply_route(card, sc8280xp_voice_capture_release,
+				   ARRAY_SIZE(sc8280xp_voice_capture_release));
+	sc8280xp_voice_capture_bus_release(data);
+	data->voice_capture_power = false;
 
 	return 1;
 }
@@ -142,6 +246,10 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_card *card = rtd->card;
 	struct snd_soc_jack *dp_jack  = NULL;
 	int dp_pcm_id = 0;
+
+	/* The link whose capture stream is the WCD937x TX macro's DAI. */
+	if (cpu_dai->id == TX_CODEC_DMA_TX_3)
+		data->voice_tx_rtd = rtd;
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX...QUATERNARY_MI2S_TX:
