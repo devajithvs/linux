@@ -1214,18 +1214,22 @@ static void vg_daemon_cleanup_locked(void)
 
 static int vg_daemon_start(u32 vsid)
 {
-	/* Stock's order, corrected (F0679/F0680; results/audio/
-	 * 2026-12-09-voice-tx-stock-order/): both hostless front ends open
-	 * with the DONT_CARE VSID first -- RX at +0, TX at +8K -- so the APM
-	 * keeps one VCPM proxy manager for the call; only then is the real
-	 * VSID set, on each graph's own client.  RX then takes its I2S
-	 * endpoint records, registers its VCPM tables, votes the MI2S clock
-	 * and starts; TX runs the same sequence on the codec-DMA source.  A
-	 * TX failure stops and closes TX alone, so RX stays started and the
-	 * owner still hears the far end.
+	/* TX-first discriminator (2026-12-10; F0686): the two hostless front
+	 * ends still open with the payload's DONT_CARE VSID before any real
+	 * VSID is set, but the order is swapped -- TX at +8K first, then RX
+	 * at +0, each open waiting for its own basic response.  No SET_CFG is
+	 * ever sent while an open is pending.  If TX answers and RX does not,
+	 * the deferral is the second voice-call graph, not the TX payload; if
+	 * TX does not answer first, the TX graph itself is refused.  After
+	 * both opens the real VSID is set on each graph's own client; RX then
+	 * takes its I2S endpoint records, registers its VCPM tables, votes the
+	 * MI2S clock and starts, and TX runs the same sequence on the
+	 * codec-DMA source.  A TX failure stops and closes TX alone, so RX
+	 * stays started and the owner still hears the far end.
 	 *
-	 * vg_send waits at most VG_TIMEOUT (15 s) for every APM reply, so a
-	 * TX open the APM does not answer (F0673) cannot hang the daemon.
+	 * A timeout on either open aborts without any VSID config and tears
+	 * the already-opened graph down (F0686's fail-closed fallback), so a
+	 * pending open never receives a config.
 	 */
 	u8 *rx_buf = vgd.buf;
 	dma_addr_t rx_map;
@@ -1263,43 +1267,15 @@ static int vg_daemon_start(u32 vsid)
 	rx_map = vgd.map_addr;
 	tx_map = vgd.map_addr + VG_BUF_SIZE;
 
-	/* ---- RX: the first graph, with the payload's DONT_CARE VSID ---- */
-	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
-	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
-			    VG_OPEN_LEN);
-	if (ret) {
-		dev_err(vgd.p->dev, "voice-graph: daemon RX open transport failed: %d\n",
-			ret);
-		goto fail_rx;
-	}
-	status = vg_graph_status(vgd.p, APM_CMD_GRAPH_OPEN, "daemon RX open");
-	if (status) {
-		dev_err(vgd.p->dev, "voice-graph: daemon RX open APM status %#x\n",
-			status);
-		ret = -EIO;
-		goto fail_rx;
-	}
-	vgd.rx_open = true;
-	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
-		 vsid);
-
-	/* The TX open follows immediately, still with the payload's DONT_CARE
-	 * VSID: while no real VSID exists the APM reuses the one VCPM proxy
-	 * manager for both graphs.  Opening TX only after RX's real VSID
-	 * creates a second DONT_CARE manager, and the TX VSID SET_CFG then
-	 * merges it while its open is pending -- the merge writes through a
-	 * NULL proxy_sg_list_ptr and kills the APM (F0680,
-	 * results/audio/2026-12-09-voice-tx-stock-order/).
-	 */
+	/* ---- TX: the first graph in this build's order, DONT_CARE ---- */
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
 	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.handle, vg_tx_open_spf,
 			    VG_TX_OPEN_LEN);
 	if (ret == -ETIMEDOUT) {
-		/* The open is still pending in the APM.  Sending the RX VSID
-		 * SET_CFG now would reach the VCPM proxy merge with the TX
-		 * manager's list still NULL -- the F0680 null write.  Send no
-		 * SET_CFG at all; tear RX down exactly as a stop does and fail,
-		 * so the owner hears nothing instead of a half graph.
+		/* The open is still pending in the APM.  Sending any VSID
+		 * SET_CFG now would reach the VCPM proxy merge with a manager
+		 * whose list is still NULL -- the F0680 null write.  Send no
+		 * SET_CFG at all and fail closed.
 		 */
 		dev_err(vgd.p2->dev,
 			"voice-graph: TX open unanswered; aborting start without any VSID config\n");
@@ -1324,6 +1300,33 @@ static int vg_daemon_start(u32 vsid)
 			dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
 		}
 	}
+
+	/* ---- RX: the second graph, synchronous with DONT_CARE ---- */
+	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
+	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
+			    VG_OPEN_LEN);
+	if (ret == -ETIMEDOUT) {
+		dev_err(vgd.p->dev,
+			"voice-graph: RX open unanswered; aborting start without any VSID config\n");
+		ret = -ETIMEDOUT;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX open transport failed: %d\n",
+			ret);
+		goto fail_rx;
+	}
+	status = vg_graph_status(vgd.p, APM_CMD_GRAPH_OPEN, "daemon RX open");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX open APM status %#x\n",
+			status);
+		ret = -EIO;
+		goto fail_rx;
+	}
+	vgd.rx_open = true;
+	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
+		 vsid);
 
 	/* Both graphs exist: set the real VSID on each graph's own client. */
 	ret = vg_vcpm_config_oob(vgd.p, rx_buf, rx_map, vgd.handle, vsid, false);
