@@ -92,6 +92,10 @@
 #define VCPM_MODULE_INSTANCE_ID			4
 #define VCPM_PARAM_ID_VSID			0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
+#define VCPM_PARAM_ID_CAL_KEYS			0x0800116b
+#define VCPM_CAL_KEY_VOLUME			0x08001166
+#define VCPM_CAL_KEY_BOOST			0x080011b6
+#define VCPM_CAL_KEY_BWE			0x08001167
 #define VOICEMMODE1				0x11c05000
 #define PARAM_ID_I2S_INTF_CFG			0x08001019
 #define PARAM_ID_CODEC_DMA_INTF_CFG		0x08001063
@@ -100,26 +104,21 @@
 #define MODULE_IID_I2S_SINK			0x4023
 #define MODULE_IID_CODEC_DMA_SOURCE		0x43af
 #define APM_SVC_ID				1
-#define VG_TIMEOUT				(15 * HZ)
+#define VG_TIMEOUT				(5 * HZ)
 #define VG_BUF_SIZE				8192	/* ALIGN(payload, 4K), mainline convention */
-/* One coherent allocation, one map handle: TX graph slot at +0, RX graph
- * slot at +8 K (the addresses every accepted open has used), and the VCPM
- * tables after them.  The APM map is per client token and a second region
- * was never read (F0671, step 83), so every OOB header addresses an offset
- * under this one handle.
+/* Each graph has its own coherent page and its own map handle from its own
+ * port, laid out as vermeer-mainline's q6apm-voice.c lays out one path:
+ * open at +0, the graph's non-persist cal at ALIGN(open, 4K), the VCPM
+ * persistent records at ALIGN(cal, 4K).  RX's open is 4,160 B (cal +8 K) and
+ * TX's 3,704 B (cal +4 K); both persist bases are +16 K because the largest
+ * cal (the TX graph's 5,472 B) ends below +10 K.  The PREPARE/START bodies
+ * overwrite the open slot at +0, which the DSP has already read.
  */
-#define VG_VCPM_BASE				(2 * VG_BUF_SIZE)
-/* TX VSID+channel SET_CFG slot: after the VCPM tables (which end below
- * +38672) and before the 64 KiB map ends.  It is written once both graphs
- * are open, so it never overlaps the TX open payload at +8K.
- */
-#define VG_TX_CFG_OFF				(5 * VG_BUF_SIZE)
+#define VG_CAL_BASE				8192
+#define VG_TX_CAL_BASE				4096
+#define VG_VCPM_BASE				(4 * 4096)
 #define VG_MAP_SIZE				65536
-/* The TX graph's own payload page: each GRAPH_OPEN gets its own map, as both
- * working external voix stacks do (one buffer + map per graph, from that
- * graph's port).  The TX open sits at +0 of this map.
- */
-#define VG_TX_MAP_SIZE				8192
+#define VG_TX_MAP_SIZE				65536
 /*
  * In-band per-packet ceiling.  The GLINK TX FIFO is SZ_16K and qcom_glink_tx()
  * rejects hlen + dlen >= tx_pipe->length, but packet_router_send_svc_pkt() uses
@@ -155,6 +154,9 @@ struct vg_probe {
 	u32 w0;
 	u32 w1;
 	int len;
+	u32 seq;
+	u32 expected_token;
+	u32 expected_opcode;
 };
 
 struct vg_cmd_hdr {
@@ -190,6 +192,25 @@ static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
 		memcpy(&p->w1, d->payload + 4, 4);
 	dev_info(p->dev, "voice-graph-probe: response opcode=%#x token=%#x payload=%d w0=%#x w1=%#x\n",
 		 p->opcode, p->token, p->len, p->w0, p->w1);
+
+	/* Match like vermeer-mainline's voice_callback (q6apm-voice.c,
+	 * GPL-2.0-only): only the answer to the command in flight completes
+	 * this path's waiter, so a late answer to a timed-out request cannot
+	 * be taken as the next command's.  Every packet is logged first. */
+	if (!p->expected_token || d->hdr.token != p->expected_token)
+		return 0;
+	if (d->hdr.opcode == GPR_BASIC_RSP_RESULT) {
+		if (p->w0 != p->expected_opcode)
+			return 0;
+		/* A successful MAP has a separate response with the handle. */
+		if (p->w0 == APM_CMD_SHARED_MEM_MAP_REGIONS && !p->w1)
+			return 0;
+	} else if (d->hdr.opcode == APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) {
+		if (p->expected_opcode != APM_CMD_SHARED_MEM_MAP_REGIONS)
+			return 0;
+	} else {
+		return 0;
+	}
 	p->done = true;
 	wake_up(&p->wait);
 	return 0;
@@ -199,12 +220,19 @@ static int vg_cb(const struct gpr_resp_pkt *d, void *priv, int op)
  * is build + wait; the two halves stay separate so a caller can choose when
  * to wait.
  */
-static int vg_send_build(struct vg_probe *p, u32 opcode, u32 token,
+static int vg_send_build(struct vg_probe *p, u32 opcode,
 			 const void *body, size_t len)
 {
 	struct gpr_pkt *pkt;
+	u32 token;
 	int size = GPR_HDR_SIZE + len;
 	int ret;
+
+	/* A fresh token per command on this path (vermeer-mainline's
+	 * per-path sequence); it never repeats, and 0 is reserved. */
+	if (!++p->seq)
+		++p->seq;
+	token = p->seq;
 
 	pkt = kzalloc(size, GFP_KERNEL);
 	if (!pkt)
@@ -226,6 +254,8 @@ static int vg_send_build(struct vg_probe *p, u32 opcode, u32 token,
 	p->w0 = 0;
 	p->w1 = 0;
 	p->len = 0;
+	p->expected_token = token;
+	p->expected_opcode = opcode;
 	dev_info(p->dev, "voice-graph-probe: send opcode=%#x token=%#x size=%d\n",
 		 opcode, token, size);
 	ret = gpr_send_port_pkt(p->port, pkt);
@@ -239,17 +269,22 @@ static int vg_send_build(struct vg_probe *p, u32 opcode, u32 token,
 
 static int vg_wait(struct vg_probe *p, u32 opcode)
 {
+	int ret = 0;
+
 	if (!wait_event_timeout(p->wait, p->done, VG_TIMEOUT)) {
 		dev_err(p->dev, "voice-graph-probe: opcode=%#x NO RESPONSE in %d s\n",
 			opcode, VG_TIMEOUT / HZ);
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
 	}
-	return 0;
+	/* A timed-out request may still be answered; keep it from matching
+	 * the next command.  (vermeer-mainline q6apm-voice.c, GPL-2.0-only.) */
+	p->expected_token = 0;
+	return ret;
 }
 
-static int vg_send(struct vg_probe *p, u32 opcode, u32 token, const void *body, size_t len)
+static int vg_send(struct vg_probe *p, u32 opcode, const void *body, size_t len)
 {
-	int ret = vg_send_build(p, opcode, token, body, len);
+	int ret = vg_send_build(p, opcode, body, len);
 
 	return ret ? ret : vg_wait(p, opcode);
 }
@@ -266,7 +301,7 @@ static int vg_map(struct vg_probe *p, dma_addr_t phys, u32 size, u32 *handle)
 	};
 	int ret;
 
-	ret = vg_send(p, APM_CMD_SHARED_MEM_MAP_REGIONS, 0x101, &cmd, sizeof(cmd));
+	ret = vg_send(p, APM_CMD_SHARED_MEM_MAP_REGIONS, &cmd, sizeof(cmd));
 	if (ret)
 		return ret;
 
@@ -286,10 +321,10 @@ static int vg_map(struct vg_probe *p, dma_addr_t phys, u32 size, u32 *handle)
 
 static int vg_unmap(struct vg_probe *p, u32 handle)
 {
-	return vg_send(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, 0x105, &handle, sizeof(handle));
+	return vg_send(p, APM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle));
 }
 
-static int vg_inband_cmd(struct vg_probe *p, u32 opcode, u32 token,
+static int vg_inband_cmd(struct vg_probe *p, u32 opcode,
 			 const void *body, size_t len, const char *what)
 {
 	struct vg_cmd_hdr hdr = {
@@ -309,7 +344,7 @@ static int vg_inband_cmd(struct vg_probe *p, u32 opcode, u32 token,
 
 	dev_info(p->dev, "voice-graph-probe: send in-band %s opcode=%#x payload=%zu\n",
 		 what, opcode, len);
-	ret = vg_send(p, opcode, token, payload, sizeof(hdr) + len);
+	ret = vg_send(p, opcode, payload, sizeof(hdr) + len);
 	kfree(payload);
 	return ret;
 }
@@ -325,7 +360,7 @@ static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 hand
 		hdr.lsw = lower_32_bits(phys);
 		hdr.msw = upper_32_bits(phys);
 		hdr.handle = handle;
-		return vg_send(p, APM_CMD_GRAPH_OPEN, 0x102, &hdr, sizeof(hdr));
+		return vg_send(p, APM_CMD_GRAPH_OPEN, &hdr, sizeof(hdr));
 	}
 
 	if (len > VG_INBAND_MAX_BLOB) {
@@ -334,10 +369,10 @@ static int vg_graph_open(struct vg_probe *p, bool oob, dma_addr_t phys, u32 hand
 		return -E2BIG;
 	}
 
-	return vg_inband_cmd(p, APM_CMD_GRAPH_OPEN, 0x102, blob, len, "open");
+	return vg_inband_cmd(p, APM_CMD_GRAPH_OPEN, blob, len, "open");
 }
 
-static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
+static int vg_sg_cmd(struct vg_probe *p, u32 opcode,
 		     const u32 *sgs, int n, const char *what)
 {
 	u32 plen = 4 * (1 + n);
@@ -357,7 +392,7 @@ static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
 	w[4] = n;
 	memcpy(&w[5], sgs, n * sizeof(u32));
 
-	ret = vg_inband_cmd(p, opcode, token, w, total, what);
+	ret = vg_inband_cmd(p, opcode, w, total, what);
 	kfree(w);
 	if (ret)
 		return ret;
@@ -373,7 +408,7 @@ static int vg_sg_cmd(struct vg_probe *p, u32 opcode, u32 token,
  * buf is the graph's mapped payload and has been read by the open already.
  */
 static int vg_oob_sg_cmd(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
-			 u32 handle, u32 opcode, u32 token,
+			 u32 handle, u32 opcode,
 			 const u32 *sgs, int n, const char *what)
 {
 	u32 plen = 4 * (1 + n);
@@ -397,7 +432,7 @@ static int vg_oob_sg_cmd(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
 	w[4] = n;
 	memcpy(&w[5], sgs, n * sizeof(u32));
 
-	ret = vg_send(p, opcode, token, &hdr, sizeof(hdr));
+	ret = vg_send(p, opcode, &hdr, sizeof(hdr));
 	if (ret)
 		return ret;
 	status = vg_graph_status(p, opcode, what);
@@ -433,10 +468,10 @@ static int vg_graph_close(struct vg_probe *p, bool oob, dma_addr_t phys, u32 han
 		};
 
 		memcpy(buf, body, total);
-		return vg_send(p, APM_CMD_GRAPH_CLOSE, 0x103, &hdr, sizeof(hdr));
+		return vg_send(p, APM_CMD_GRAPH_CLOSE, &hdr, sizeof(hdr));
 	}
 
-	return vg_sg_cmd(p, APM_CMD_GRAPH_CLOSE, 0x103, sgs, n, "close");
+	return vg_sg_cmd(p, APM_CMD_GRAPH_CLOSE, sgs, n, "close");
 }
 
 static int vg_cal_chunk(struct vg_probe *p, u32 sgid, const u8 *data, u32 len)
@@ -475,8 +510,7 @@ static int vg_cal_chunk(struct vg_probe *p, u32 sgid, const u8 *data, u32 len)
 			return -E2BIG;
 		}
 
-		ret = vg_inband_cmd(p, APM_CMD_SET_CFG, 0x120 + idx,
-				    data + off, clen, "cal chunk");
+		ret = vg_inband_cmd(p, APM_CMD_SET_CFG, data + off, clen, "cal chunk");
 		if (ret)
 			return ret;
 		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
@@ -559,7 +593,7 @@ static int vg_cal_send_oob(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
 			.size = dst,
 		};
 
-		ret = vg_send(p, APM_CMD_SET_CFG, 0x130 + i, &hdr, sizeof(hdr));
+		ret = vg_send(p, APM_CMD_SET_CFG, &hdr, sizeof(hdr));
 		if (ret)
 			return ret;
 		status = vg_graph_status(p, APM_CMD_SET_CFG, "cal");
@@ -729,8 +763,7 @@ static int vg_vcpm_config_oob(struct vg_probe *p, u8 *buf,
 	}
 	hdr.size = words * 4;
 
-	ret = vg_send(p, APM_CMD_SET_CFG, tx_channels ? 0x140 : 0x13f,
-		      &hdr, sizeof(hdr));
+	ret = vg_send(p, APM_CMD_SET_CFG, &hdr, sizeof(hdr));
 	if (ret)
 		return ret;
 	status = vg_graph_status(p, APM_CMD_SET_CFG,
@@ -768,7 +801,7 @@ static int vg_ep_intf_cfg_oob(struct vg_probe *p, u8 *buf,
 	memcpy(&w[4], val, psize);
 	memset((u8 *)buf + 16 + psize, 0, total - 16 - psize);
 
-	ret = vg_send(p, APM_CMD_SET_CFG, 0x150 + iid, &hdr, sizeof(hdr));
+	ret = vg_send(p, APM_CMD_SET_CFG, &hdr, sizeof(hdr));
 	if (ret)
 		return ret;
 	status = vg_graph_status(p, APM_CMD_SET_CFG, what);
@@ -859,18 +892,14 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 		dev_info(p->dev, "voice-graph-probe: SEC_MI2S_IBIT 3072000 Hz voted\n");
 	}
 
-	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
-			       APM_CMD_GRAPH_PREPARE, 0x104,
-			       vg_sg_id, VG_NUM_SG, "RX prepare");
+	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_PREPARE, vg_sg_id, VG_NUM_SG, "RX prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: RX PREPARE status %#x, "
 			 "aborting\n", status);
 		ret = -EIO;
 		goto out;
 	}
-	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle,
-			       APM_CMD_GRAPH_START, 0x108,
-			       vg_sg_id, VG_NUM_SG, "RX start");
+	status = vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_START, vg_sg_id, VG_NUM_SG, "RX start");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: RX START status %#x, "
 			 "aborting\n", status);
@@ -924,18 +953,14 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 		goto out;
 	}
 
-	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
-			       APM_CMD_GRAPH_PREPARE, 0x10a,
-			       vg_tx_sg_id, VG_TX_NUM_SG, "TX prepare");
+	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_PREPARE, vg_tx_sg_id, VG_TX_NUM_SG, "TX prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: TX PREPARE status %#x, "
 			 "aborting\n", status);
 		ret = -EIO;
 		goto out;
 	}
-	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle,
-			       APM_CMD_GRAPH_START, 0x10b,
-			       vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
+	status = vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_START, vg_tx_sg_id, VG_TX_NUM_SG, "TX start");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: TX START status %#x, "
 			 "aborting\n", status);
@@ -946,16 +971,12 @@ static int vg_oob_stock_sequence(struct vg_probe *p,
 
 out:
 	if (tx_open) {
-		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_STOP,
-			      0x10c, vg_tx_sg_id, VG_TX_NUM_SG, "TX stop");
-		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_CLOSE,
-			      0x10d, vg_tx_sg_id, VG_TX_NUM_SG, "TX close");
+		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_STOP, vg_tx_sg_id, VG_TX_NUM_SG, "TX stop");
+		vg_oob_sg_cmd(p2, tx_buf, tx_map, tx_handle, APM_CMD_GRAPH_CLOSE, vg_tx_sg_id, VG_TX_NUM_SG, "TX close");
 	}
 	if (rx_open) {
-		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_STOP,
-			      0x10e, vg_sg_id, VG_NUM_SG, "RX stop");
-		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_CLOSE,
-			      0x10f, vg_sg_id, VG_NUM_SG, "RX close");
+		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_STOP, vg_sg_id, VG_NUM_SG, "RX stop");
+		vg_oob_sg_cmd(p, rx_buf, rx_map, rx_handle, APM_CMD_GRAPH_CLOSE, vg_sg_id, VG_NUM_SG, "RX close");
 	}
 	if (voted) {
 		clk_disable_unprepare(sec_ibit);
@@ -992,18 +1013,18 @@ static int vg_sequence(struct vg_probe *p, const u8 *blob, u32 len,
 		goto close;
 	}
 
-	status = vg_sg_cmd(p, APM_CMD_GRAPH_PREPARE, 0x104, sgs, n, "prepare");
+	status = vg_sg_cmd(p, APM_CMD_GRAPH_PREPARE, sgs, n, "prepare");
 	if (status != 0) {
 		dev_info(p->dev, "voice-graph-probe: %s PREPARE status %#x, no start\n",
 			 label, status);
 		goto close;
 	}
 
-	status = vg_sg_cmd(p, APM_CMD_GRAPH_START, 0x108, sgs, n, "start");
+	status = vg_sg_cmd(p, APM_CMD_GRAPH_START, sgs, n, "start");
 	if (status == 0) {
 		dev_info(p->dev, "voice-graph-probe: %s GRAPH STARTED status 0\n",
 			 label);
-		vg_sg_cmd(p, APM_CMD_GRAPH_STOP, 0x109, sgs, n, "stop");
+		vg_sg_cmd(p, APM_CMD_GRAPH_STOP, sgs, n, "stop");
 	} else {
 		dev_info(p->dev, "voice-graph-probe: %s START status %#x\n",
 			 label, status);
@@ -1051,21 +1072,11 @@ struct vg_daemon {
 	u32 rx_vcpm_reg, tx_vcpm_reg;
 	struct clk *clk;
 	struct mutex lock;
-	bool rx_open, tx_open, voted;
+	bool rx_open, tx_open, rx_started, tx_started, voted;
 };
 
 static struct vg_daemon vgd;
 static struct dentry *vgd_dir;
-
-static size_t vg_vcpm_slot(int i)
-{
-	size_t off = 0;
-	int j;
-
-	for (j = 0; j < i; j++)
-		off += vg_vcpm_sg[j].len;
-	return off;
-}
 
 /* GSL's per-sub-graph persistent calibration transport: the rebuilt VCPM
  * table is in mapped shared memory and APM_CMD_REGISTER_CFG (0x01001008)
@@ -1084,7 +1095,7 @@ static int vg_daemon_cfg_cmd(struct vg_probe *p, u32 opcode, dma_addr_t addr,
 	};
 	int ret, status;
 
-	ret = vg_send(p, opcode, opcode + 0x1000, &hdr, sizeof(hdr));
+	ret = vg_send(p, opcode, &hdr, sizeof(hdr));
 	if (ret)
 		return ret;
 	status = vg_graph_status(p, opcode, what);
@@ -1092,48 +1103,82 @@ static int vg_daemon_cfg_cmd(struct vg_probe *p, u32 opcode, dma_addr_t addr,
 	return status;
 }
 
-static void vg_daemon_deregister_vcpm(bool rx)
+/* Each graph's VCPM persistent records are one REGISTER_CFG each, addressed
+ * into that graph's own map at VG_VCPM_BASE (vermeer-mainline's
+ * voice_persist, one record per call; GSL's gsl_graph.c:1101-1160 does the
+ * same per sub-graph).
+ */
+static int vg_daemon_register_path(struct vg_probe *p, u8 *buf,
+				   dma_addr_t map_addr, u32 handle,
+				   const u32 *sgs, int n, u32 *reg,
+				   const char *what)
 {
-	struct vg_probe *p = rx ? vgd.p : vgd.p2;
-	u32 *reg = rx ? &vgd.rx_vcpm_reg : &vgd.tx_vcpm_reg;
-	int i;
+	size_t off = 0;
+	int i, j, ret;
 
 	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
-		if (!(*reg & BIT(i)))
+		bool wanted = false;
+
+		for (j = 0; j < n; j++)
+			if (vg_vcpm_sg[i].sg_id == sgs[j])
+				wanted = true;
+		if (!wanted)
 			continue;
-		vg_daemon_cfg_cmd(p, APM_CMD_DEREGISTER_CFG,
-				  vgd.map_addr + VG_VCPM_BASE + vg_vcpm_slot(i),
-				  vgd.handle, vg_vcpm_sg[i].len,
-				  "VCPM deregister");
+		if (VG_VCPM_BASE + off + vg_vcpm_sg[i].len > VG_MAP_SIZE)
+			return -E2BIG;
+		memcpy(buf + VG_VCPM_BASE + off, vg_vcpm_sg[i].data,
+		       vg_vcpm_sg[i].len);
+		ret = vg_daemon_cfg_cmd(p, APM_CMD_REGISTER_CFG,
+					map_addr + VG_VCPM_BASE + off, handle,
+					vg_vcpm_sg[i].len, what);
+		if (ret)
+			return ret;
+		*reg |= BIT(i);
+		off += vg_vcpm_sg[i].len;
+	}
+	return 0;
+}
+
+static void vg_daemon_deregister_path(struct vg_probe *p, u8 *buf,
+				      dma_addr_t map_addr, u32 handle,
+				      const u32 *sgs, int n, u32 *reg,
+				      const char *what)
+{
+	size_t off = 0;
+	int i, j;
+
+	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+		bool wanted = false;
+
+		for (j = 0; j < n; j++)
+			if (vg_vcpm_sg[i].sg_id == sgs[j])
+				wanted = true;
+		if (!wanted)
+			continue;
+		if (*reg & BIT(i))
+			vg_daemon_cfg_cmd(p, APM_CMD_DEREGISTER_CFG,
+					  map_addr + VG_VCPM_BASE + off, handle,
+					  vg_vcpm_sg[i].len, what);
+		off += vg_vcpm_sg[i].len;
 	}
 	*reg = 0;
 }
 
-/* The map is per session: stock's two hostless PCMs map at start and unmap
- * at the end of the call.  A failed unmap (an outstanding graph open, F0673's
- * 0xa) keeps the handle so the next start can retry; the module exit always
- * tries again.
+/* Map one graph's page from that graph's own port (vermeer-mainline's
+ * voice_map).  A failed unmap (an outstanding graph open, F0673's 0xa) keeps
+ * the handle so the next start can retry; the module exit always tries again.
  */
-static int vg_daemon_map_locked(void)
+static int vg_daemon_map_locked_one(struct vg_probe *p, dma_addr_t addr,
+				    size_t size, u32 *handle, const char *what)
 {
 	int ret;
 
-	if (!vgd.handle) {
-		ret = vg_map(vgd.p, vgd.map_addr, vgd.map_size, &vgd.handle);
-		if (ret) {
-			dev_err(vgd.p->dev, "voice-graph: RX map failed: %d\n", ret);
-			return ret;
-		}
-	}
-	if (!vgd.tx_handle) {
-		ret = vg_map(vgd.p2, vgd.tx_map_addr, vgd.tx_map_size,
-			     &vgd.tx_handle);
-		if (ret) {
-			dev_err(vgd.p2->dev, "voice-graph: TX map failed: %d\n", ret);
-			return ret;
-		}
-	}
-	return 0;
+	if (*handle)
+		return 0;
+	ret = vg_map(p, addr, size, handle);
+	if (ret)
+		dev_err(p->dev, "voice-graph: %s map failed: %d\n", what, ret);
+	return ret;
 }
 
 static int vg_daemon_unmap_one_locked(struct vg_probe *p, u32 *handle,
@@ -1165,21 +1210,22 @@ static int vg_daemon_unmap_locked(void)
 	return rx ? rx : tx;
 }
 
-/* A TX failure stops and closes only the TX graph.  RX and the MI2S clock
- * stay up, so the owner still hears the far end (stock's call path keeps the
- * downlink when the uplink fails).
- */
 static void vg_daemon_cleanup_tx_locked(void)
 {
 	if (!vgd.tx_open)
 		return;
+	if (vgd.tx_started) {
+		vg_oob_sg_cmd(vgd.p2, vgd.tx_buf, vgd.tx_map_addr, vgd.tx_handle,
+			      APM_CMD_GRAPH_STOP, vg_tx_sg_id, VG_TX_NUM_SG,
+			      "daemon TX stop");
+		vgd.tx_started = false;
+	}
+	vg_daemon_deregister_path(vgd.p2, vgd.tx_buf, vgd.tx_map_addr,
+				  vgd.tx_handle, vg_tx_sg_id, VG_TX_NUM_SG,
+				  &vgd.tx_vcpm_reg, "VCPM deregister");
 	vg_oob_sg_cmd(vgd.p2, vgd.tx_buf, vgd.tx_map_addr, vgd.tx_handle,
-		      APM_CMD_GRAPH_STOP, 0x10c, vg_tx_sg_id,
-		      VG_TX_NUM_SG, "daemon TX stop");
-	vg_daemon_deregister_vcpm(false);
-	vg_oob_sg_cmd(vgd.p2, vgd.tx_buf, vgd.tx_map_addr, vgd.tx_handle,
-		      APM_CMD_GRAPH_CLOSE, 0x10d, vg_tx_sg_id,
-		      VG_TX_NUM_SG, "daemon TX close");
+		      APM_CMD_GRAPH_CLOSE, vg_tx_sg_id, VG_TX_NUM_SG,
+		      "daemon TX close");
 	vgd.tx_open = false;
 }
 
@@ -1187,13 +1233,18 @@ static void vg_daemon_cleanup_locked(void)
 {
 	vg_daemon_cleanup_tx_locked();
 	if (vgd.rx_open) {
+		if (vgd.rx_started) {
+			vg_oob_sg_cmd(vgd.p, vgd.buf, vgd.map_addr, vgd.handle,
+				      APM_CMD_GRAPH_STOP, vg_sg_id, VG_NUM_SG,
+				      "daemon RX stop");
+			vgd.rx_started = false;
+		}
+		vg_daemon_deregister_path(vgd.p, vgd.buf, vgd.map_addr,
+					  vgd.handle, vg_sg_id, VG_NUM_SG,
+					  &vgd.rx_vcpm_reg, "VCPM deregister");
 		vg_oob_sg_cmd(vgd.p, vgd.buf, vgd.map_addr, vgd.handle,
-			      APM_CMD_GRAPH_STOP, 0x10e, vg_sg_id,
-			      VG_NUM_SG, "daemon RX stop");
-		vg_daemon_deregister_vcpm(true);
-		vg_oob_sg_cmd(vgd.p, vgd.buf, vgd.map_addr, vgd.handle,
-			      APM_CMD_GRAPH_CLOSE, 0x10f, vg_sg_id,
-			      VG_NUM_SG, "daemon RX close");
+			      APM_CMD_GRAPH_CLOSE, vg_sg_id, VG_NUM_SG,
+			      "daemon RX close");
 		vgd.rx_open = false;
 	}
 	if (vgd.voted) {
@@ -1204,57 +1255,124 @@ static void vg_daemon_cleanup_locked(void)
 	vg_daemon_unmap_locked();
 }
 
-/* Stock applies a graph's own cal inside gsl_open, after the open's basic
- * response and before the next graph opens: the non-persist ACDB cal as
- * APM_CMD_SET_CFG (gsl_graph.c:821-900) and then the sub-graph persistent
- * VCPM cal table as APM_CMD_REGISTER_CFG (gsl_graph.c:1101-1160), both on the
- * graph's own client port and both answered.  This is the RX graph's cal in
- * stock's call order: the RX open is answered, nothing is pending, and only
- * then does the TX graph open.
+/* One APM_CMD_SET_CFG for the whole graph's non-persist calibration, as
+ * vermeer-mainline sends its path's cal blob (q6apm-voice.c: voice_oob(..., 
+ * APM_CMD_SET_CFG, cal_offset, cal_size)) and as GSL packs the five RX
+ * sub-graphs' records (F0690's stock diff).  The flat ACDB list's IID-4
+ * VCPM entries stay out: they are the VCPM cal table, registered separately
+ * (F0689, F0690 s1).
  */
-static int vg_daemon_register_vcpm(void)
+static int vg_cal_send_graph(struct vg_probe *p, u8 *buf, dma_addr_t map_addr,
+			     u32 handle, u32 cal_base, const u32 *sgs, int n,
+			     const char *what)
 {
-	int i, ret;
+	u32 len = 0, skipped = 0;
+	int i, j, ret, status;
+	struct vg_cmd_hdr hdr;
 
-	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
-		size_t slot = vg_vcpm_slot(i);
-		u32 len = vg_vcpm_sg[i].len;
+	for (i = 0; i < VG_CAL_NUM_SG; i++) {
+		const u8 *data = vg_cal_sg[i].data;
+		u32 src = 0, ilen = vg_cal_sg[i].len;
 		bool wanted = false;
-		int j;
 
-		for (j = 0; j < VG_NUM_SG; j++)
-			if (vg_vcpm_sg[i].sg_id == vg_sg_id[j])
+		for (j = 0; j < n; j++)
+			if (vg_cal_sg[i].sg_id == sgs[j])
 				wanted = true;
 		if (!wanted)
 			continue;
+		while (src < ilen) {
+			u32 miid, rsz;
+			size_t rl;
 
-		memcpy(vgd.buf + VG_VCPM_BASE + slot, vg_vcpm_sg[i].data, len);
-		ret = vg_daemon_cfg_cmd(vgd.p, APM_CMD_REGISTER_CFG,
-					vgd.map_addr + VG_VCPM_BASE + slot,
-					vgd.handle, len, "VCPM register");
-		if (ret)
-			return ret;
-		vgd.rx_vcpm_reg |= BIT(i);
+			if (src + 16 > ilen)
+				return -EINVAL;
+			memcpy(&miid, data + src, sizeof(miid));
+			memcpy(&rsz, data + src + 8, sizeof(rsz));
+			rl = ALIGN(16 + rsz, 8);
+			if (src + rl > ilen)
+				return -EINVAL;
+			if (miid == VCPM_MODULE_INSTANCE_ID) {
+				skipped++;
+			} else {
+				if (cal_base + len + rl > VG_VCPM_BASE)
+					return -E2BIG;
+				memcpy(buf + cal_base + len, data + src, rl);
+				len += rl;
+			}
+			src += rl;
+		}
 	}
-	return 0;
+	if (!len) {
+		dev_info(p->dev, "voice-graph: %s no non-persist records\n", what);
+		return 0;
+	}
+
+	hdr.lsw = lower_32_bits(map_addr + cal_base);
+	hdr.msw = upper_32_bits(map_addr + cal_base);
+	hdr.handle = handle;
+	hdr.size = len;
+	ret = vg_send(p, APM_CMD_SET_CFG, &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
+	status = vg_graph_status(p, APM_CMD_SET_CFG, what);
+	dev_info(p->dev, "voice-graph: %s one SET_CFG %u B (skipped %u VCPM) status %#x\n",
+		 what, len, skipped, status);
+	return status;
+}
+
+/* Stock GSL and vermeer both send the VSID, the TX channel info and the cal
+ * keys as an in-band APM_CMD_SET_CFG carrying one apm_module_param_data
+ * record to VCPM IID 4 (gsl_common; vermeer voice_param).  Small enough for
+ * the 4 KiB GPR intent.
+ */
+static int vg_module_param(struct vg_probe *p, u32 miid, u32 pid,
+			   const u32 *values, u32 count, const char *what)
+{
+	u32 psize = count * sizeof(u32);
+	u32 total = ALIGN(16 + psize, 8);
+	u32 *w;
+	int ret, status;
+
+	w = kzalloc(total, GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	w[0] = miid;
+	w[1] = pid;
+	w[2] = psize;
+	w[3] = 0;
+	memcpy(&w[4], values, psize);
+	ret = vg_inband_cmd(p, APM_CMD_SET_CFG, w, total, what);
+	kfree(w);
+	if (ret)
+		return ret;
+	status = vg_graph_status(p, APM_CMD_SET_CFG, what);
+	dev_info(p->dev, "voice-graph: %s status %#x\n", what, status);
+	return status;
 }
 
 static int vg_daemon_start(u32 vsid)
 {
-	/* Stock's two-graph order (2026-12-10; step 1 of the discriminator):
-	 * the RX graph opens with DONT_CARE, GSL's RX cal runs while RX is the
-	 * only graph (non-persist SET_CFG, then the VCPM cal table per
-	 * sub-graph), and only then does the TX graph open.  Both graphs stay
-	 * open; there is no VSID config and no PREPARE/START in this build.
-	 * Nothing is sent to a graph whose open is pending and nothing crosses
-	 * clients: the cal is on the answered RX client, the TX open is the
-	 * last send.  A timeout on either open aborts without a config to the
-	 * pending open and tears the opened graph down (F0686/F0688).
+	/* vermeer-mainline's order and shapes, with this phone's ACDB payloads
+	 * (q6apm-voice.c, GPL-2.0-only): per path map -> open -> one SET_CFG
+	 * for the whole path cal -> one REGISTER_CFG per persistent record,
+	 * path RX then path TX; then RX VSID, TX channel info, RX cal keys;
+	 * then the endpoint records this phone's AGM prepare sends and the
+	 * MI2S clock vote; then PREPARE both and START both.  Every command
+	 * gets a fresh token and a 5 s wait.  No SET_CFG is sent while an
+	 * open is unanswered: a silent open aborts and tears the session down.
 	 */
 	u8 *rx_buf = vgd.buf;
 	dma_addr_t rx_map;
 	u8 *tx_buf = vgd.tx_buf;
 	dma_addr_t tx_map;
+	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+	const u32 cdma_cfg[3] = { 1, 4, 0x6 };
+	const u32 ep_mf_rx[3] = { 48000, (2 << 16) | 32, 1 };
+	const u32 ep_mf_tx[3] = { 48000, (2 << 16) | 16, 1 };
+	const u32 ep_fs[1] = { 1 };
+	u32 tx_channels[2] = { 0, 2 };
+	u32 cal_keys[8] = { 0, 3, VCPM_CAL_KEY_VOLUME, 2,
+			    VCPM_CAL_KEY_BOOST, 0, VCPM_CAL_KEY_BWE, 0 };
 	int ret = 0, status;
 
 	if (!vsid)
@@ -1265,20 +1383,19 @@ static int vg_daemon_start(u32 vsid)
 		goto out;
 	}
 
-	ret = vg_daemon_map_locked();
+	/* ---- path RX: map, open, one cal SET_CFG, per-record register ---- */
+	ret = vg_daemon_map_locked_one(vgd.p, vgd.map_addr, vgd.map_size,
+				       &vgd.handle, "RX");
 	if (ret)
 		goto out;
 	rx_map = vgd.map_addr;
-	tx_map = vgd.tx_map_addr;
 
-	/* ---- RX: open with DONT_CARE, keep it open ---- */
 	memcpy(rx_buf, vg_open_spf, VG_OPEN_LEN);
 	ret = vg_graph_open(vgd.p, true, rx_map, vgd.handle, vg_open_spf,
 			    VG_OPEN_LEN);
 	if (ret == -ETIMEDOUT) {
 		dev_err(vgd.p->dev,
 			"voice-graph: RX open unanswered; aborting without any VSID config\n");
-		ret = -ETIMEDOUT;
 		vg_daemon_cleanup_locked();
 		goto out;
 	}
@@ -1300,24 +1417,34 @@ static int vg_daemon_start(u32 vsid)
 	dev_info(vgd.p->dev, "voice-graph: RX OPEN ACCEPTED status 0 (vsid %#x)\n",
 		 vsid);
 
-	/* ---- RX cal, stock's gsl_graph_set_sg_cal order ---- */
-	dev_info(vgd.p->dev, "voice-graph: RX cal: non-persist SET_CFG, then the "
-		 "VCPM table per sub-graph (RX is the only graph)\n");
-	ret = vg_cal_send_oob(vgd.p, rx_buf, rx_map, vgd.handle,
-			      vg_sg_id, VG_NUM_SG);
+	ret = vg_cal_send_graph(vgd.p, rx_buf, rx_map, vgd.handle, VG_CAL_BASE,
+				vg_sg_id, VG_NUM_SG, "RX cal");
 	if (ret) {
-		dev_err(vgd.p->dev, "voice-graph: RX non-persist cal failed: %d; "
-			"opening TX anyway\n", ret);
-		ret = 0;
+		dev_err(vgd.p->dev, "voice-graph: RX cal failed: %d\n", ret);
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
 	}
-	status = vg_daemon_register_vcpm();
-	if (status) {
-		dev_err(vgd.p->dev, "voice-graph: RX VCPM table register failed: %d; "
-			"opening TX anyway\n", status);
+	ret = vg_daemon_register_path(vgd.p, rx_buf, rx_map, vgd.handle,
+				      vg_sg_id, VG_NUM_SG, &vgd.rx_vcpm_reg,
+				      "VCPM register");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: RX VCPM register failed: %d\n",
+			ret);
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
 	}
-	dev_info(vgd.p->dev, "voice-graph: RX cal done; opening TX with RX still open\n");
 
-	/* ---- TX: open with DONT_CARE, no config while it is pending ---- */
+	/* ---- path TX: map, open, one cal SET_CFG, per-record register ---- */
+	ret = vg_daemon_map_locked_one(vgd.p2, vgd.tx_map_addr, vgd.tx_map_size,
+				       &vgd.tx_handle, "TX");
+	if (ret) {
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+	tx_map = vgd.tx_map_addr;
+
 	memcpy(tx_buf, vg_tx_open_spf, VG_TX_OPEN_LEN);
 	ret = vg_graph_open(vgd.p2, true, tx_map, vgd.tx_handle, vg_tx_open_spf,
 			    VG_TX_OPEN_LEN);
@@ -1345,11 +1472,146 @@ static int vg_daemon_start(u32 vsid)
 	vgd.tx_open = true;
 	dev_info(vgd.p->dev, "voice-graph: TX OPEN ACCEPTED status 0\n");
 
-	dev_info(vgd.p->dev,
-		 "voice-graph: both graphs open with the RX cal between them; not starting (phase-B scope)\n");
+	ret = vg_cal_send_graph(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+				VG_TX_CAL_BASE, vg_tx_sg_id, VG_TX_NUM_SG,
+				"TX cal");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: TX cal failed: %d\n", ret);
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+	ret = vg_daemon_register_path(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+				      vg_tx_sg_id, VG_TX_NUM_SG,
+				      &vgd.tx_vcpm_reg, "VCPM register");
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: TX VCPM register failed: %d\n",
+			ret);
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+
+	/* ---- both paths open and calibrated: bind them to the call ---- */
+	ret = vg_module_param(vgd.p, VCPM_MODULE_INSTANCE_ID, VCPM_PARAM_ID_VSID,
+			      &vsid, 1, "RX VSID");
+	if (ret) {
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+	tx_channels[0] = vsid;
+	ret = vg_module_param(vgd.p2, VCPM_MODULE_INSTANCE_ID,
+			      VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO,
+			      tx_channels, 2, "TX channel info");
+	if (ret) {
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+	cal_keys[0] = vsid;
+	ret = vg_module_param(vgd.p, VCPM_MODULE_INSTANCE_ID,
+			      VCPM_PARAM_ID_CAL_KEYS, cal_keys, 8,
+			      "RX cal keys");
+	if (ret) {
+		ret = -EIO;
+		vg_daemon_cleanup_locked();
+		goto out;
+	}
+
+	/* ---- endpoint records (this phone's AGM prepare), then PREPARE ---- */
+	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
+				 MODULE_IID_I2S_SINK, PARAM_ID_I2S_INTF_CFG,
+				 i2s_cfg, 3, "daemon RX I2S intf cfg");
+	if (ret)
+		goto fail;
+	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
+				 MODULE_IID_I2S_SINK, PARAM_ID_HW_EP_MF_CFG,
+				 ep_mf_rx, 3, "daemon RX I2S hw-ep mf");
+	if (ret)
+		goto fail;
+	ret = vg_ep_intf_cfg_oob(vgd.p, rx_buf, rx_map, vgd.handle,
+				 MODULE_IID_I2S_SINK,
+				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
+				 ep_fs, 1, "daemon RX I2S frame size factor");
+	if (ret)
+		goto fail;
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_CODEC_DMA_INTF_CFG, cdma_cfg, 3,
+				 "daemon TX codec-DMA intf cfg");
+	if (ret)
+		goto fail;
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_MF_CFG, ep_mf_tx, 3,
+				 "daemon TX hw-ep mf");
+	if (ret)
+		goto fail;
+	ret = vg_ep_intf_cfg_oob(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+				 MODULE_IID_CODEC_DMA_SOURCE,
+				 PARAM_ID_HW_EP_FRAME_SIZE_FACTOR, ep_fs, 1,
+				 "daemon TX frame size factor");
+	if (ret)
+		goto fail;
+
+	ret = clk_set_rate(vgd.clk, 48000 * 2 * 32);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX clk_set_rate failed: %d\n",
+			ret);
+		goto fail;
+	}
+	ret = clk_prepare_enable(vgd.clk);
+	if (ret) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX clk_prepare_enable failed: %d\n",
+			ret);
+		goto fail;
+	}
+	vgd.voted = true;
+	dev_info(vgd.p->dev, "voice-graph: SEC_MI2S_IBIT 3072000 Hz voted\n");
+
+	status = vg_oob_sg_cmd(vgd.p, rx_buf, rx_map, vgd.handle,
+			       APM_CMD_GRAPH_PREPARE, vg_sg_id, VG_NUM_SG,
+			       "daemon RX prepare");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX prepare APM status %#x\n",
+			status);
+		goto fail;
+	}
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+			       APM_CMD_GRAPH_PREPARE, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX prepare");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX prepare APM status %#x\n",
+			status);
+		goto fail;
+	}
+	status = vg_oob_sg_cmd(vgd.p, rx_buf, rx_map, vgd.handle,
+			       APM_CMD_GRAPH_START, vg_sg_id, VG_NUM_SG,
+			       "daemon RX start");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon RX start APM status %#x\n",
+			status);
+		goto fail;
+	}
+	vgd.rx_started = true;
+	dev_info(vgd.p->dev, "voice-graph: RX GRAPH STARTED status 0\n");
+	status = vg_oob_sg_cmd(vgd.p2, tx_buf, tx_map, vgd.tx_handle,
+			       APM_CMD_GRAPH_START, vg_tx_sg_id,
+			       VG_TX_NUM_SG, "daemon TX start");
+	if (status) {
+		dev_err(vgd.p->dev, "voice-graph: daemon TX start APM status %#x\n",
+			status);
+		goto fail;
+	}
+	vgd.tx_started = true;
+	dev_info(vgd.p->dev, "voice-graph: TX GRAPH STARTED status 0\n");
 	ret = 0;
 	goto out;
 
+fail:
+	ret = -EIO;
+	vg_daemon_cleanup_locked();
 out:
 	mutex_unlock(&vgd.lock);
 	return ret;
@@ -1394,8 +1656,24 @@ static ssize_t vg_daemon_write(struct file *f, const char __user *ubuf,
 	return -EINVAL;
 }
 
+static ssize_t vg_daemon_read(struct file *f, char __user *ubuf, size_t len,
+			      loff_t *off)
+{
+	char buf[160];
+	int n;
+
+	mutex_lock(&vgd.lock);
+	n = scnprintf(buf, sizeof(buf),
+		      "rx_open=%d tx_open=%d rx_started=%d tx_started=%d voted=%d rx_vcpm_reg=%#x tx_vcpm_reg=%#x\n",
+		      vgd.rx_open, vgd.tx_open, vgd.rx_started, vgd.tx_started,
+		      vgd.voted, vgd.rx_vcpm_reg, vgd.tx_vcpm_reg);
+	mutex_unlock(&vgd.lock);
+	return simple_read_from_buffer(ubuf, len, off, buf, n);
+}
+
 static const struct file_operations vg_daemon_fops = {
 	.owner = THIS_MODULE,
+	.read = vg_daemon_read,
 	.write = vg_daemon_write,
 };
 
@@ -1497,14 +1775,16 @@ static int vg_daemon_init(void)
 	debugfs_create_file("control", 0600, vgd_dir, NULL, &vg_daemon_fops);
 
 	dev_info(vgd.p->dev, "voice-graph: daemon ready: RX map %#llx size %zu "
-		 "(payload +0, tables +%d, %d SGs %lu B), TX map %#llx size %zu "
-		 "(payload +0); sid %d; GPR src ports RX %#x TX %#x; map/unmap "
-		 "per start/stop; control "
+		 "(open +0, cal +%d, tables +%d, %d SGs %lu B), TX map %#llx "
+		 "size %zu (open +0, cal +%d, tables +%d); sid %d; GPR src "
+		 "ports RX %#x TX %#x; one token per command, %d s waits; "
+		 "map/unmap per start/stop; control "
 		 "/sys/kernel/debug/voice_graph_probe/control\n",
-		 (unsigned long long)vgd.map_addr, vgd.map_size, VG_VCPM_BASE,
-		 VG_VCPM_NUM_SG, VG_VCPM_TOTAL,
-		 (unsigned long long)vgd.tx_map_addr, vgd.tx_map_size, sid,
-		 (u32)vgd.p->port->id, (u32)vgd.p2->port->id);
+		 (unsigned long long)vgd.map_addr, vgd.map_size, VG_CAL_BASE,
+		 VG_VCPM_BASE, VG_VCPM_NUM_SG, VG_VCPM_TOTAL,
+		 (unsigned long long)vgd.tx_map_addr, vgd.tx_map_size,
+		 VG_TX_CAL_BASE, VG_VCPM_BASE, sid,
+		 (u32)vgd.p->port->id, (u32)vgd.p2->port->id, VG_TIMEOUT / HZ);
 	return 0;
 
 err_clk:
@@ -1818,7 +2098,7 @@ static int __init vg_init(void)
 		/* Transport control: the map is answered, the APM answers a command
 		 * with no graph, the unmap is answered. No APM_CMD_GRAPH_OPEN is sent.
 		 */
-		ret = vg_send(p, APM_CMD_GET_SPF_STATE, 0x106, NULL, 0);
+		ret = vg_send(p, APM_CMD_GET_SPF_STATE, NULL, 0);
 		if (ret)
 			goto out_map;
 		if (p->opcode != APM_CMD_RSP_GET_SPF_STATE) {
