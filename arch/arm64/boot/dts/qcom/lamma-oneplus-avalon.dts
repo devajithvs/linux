@@ -423,6 +423,22 @@
 			regulator-always-on;
 		};
 
+		/*
+		 * L14B: the fingerprint sensor's supply. 3008000-3200000 uV, init
+		 * 3008000 (oplus/cliffs_overlay_common.dtsi:137-146), and the
+		 * shipped fingerprint node fixes it at 3.008 V with 150 mA
+		 * headroom (oplus_fp/oplus_fp_24211.dtsi:9-10 ldo-config =
+		 * <3008000 3008000 150000>). The rail is switched by the sensor's
+		 * power driver, not held on: Android powers it only while the
+		 * fingerprint HAL is open.
+		 */
+		vreg_l14b_3p0: ldo14 {
+			regulator-name = "vreg_l14b_3p0";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		/* L17B: eUSB2 repeater vdd3. 2700000-3300000 uV, init 3104000. */
 		vreg_l17b_3p3: ldo17 {
 			regulator-name = "vreg_l17b_3p3";
@@ -1690,6 +1706,21 @@
 
 		pinctrl-0 = <&aw86927_int_default>;
 		pinctrl-names = "default";
+	};
+};
+
+/*
+ * The fingerprint sensor's AP-side resources: L14B at 3.008 V and reset on
+ * TLMM 55, the two lines the shipped node owns (oplus_fp/oplus_fp_24211.dtsi;
+ * dtbo_b fragment, F0703 §3). The applet opens the sensor's SPI controller
+ * inside TZ, so there is deliberately no spi@ node here: an AP SPI master would
+ * take the bus the applet is about to use (docs/plans/fingerprint-stage2.md).
+ */
+&soc {
+	fingerprint-sensor {
+		compatible = "oplus,fp_spi";
+		vdd-supply = <&vreg_l14b_3p0>;
+		reset-gpios = <&tlmm 55 GPIO_ACTIVE_LOW>;
 	};
 };
 
