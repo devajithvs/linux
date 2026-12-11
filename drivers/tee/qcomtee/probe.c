@@ -490,7 +490,7 @@ static void fp_fill_ta_config(u8 *buf, u32 len, const void *arg)
 	strscpy(buf + 0x30, "24211", 0x20);
 	strscpy(buf + 0x50, "TIANMA", 0x20);
 	strscpy(buf + 0x70, fp_sensor_name, 0x20);
-	strscpy(buf + 0x90, "unlocked", 0x20);
+	strscpy(buf + 0x90, "NULL", 0x20);
 }
 
 /*
