@@ -12,6 +12,8 @@
 #include "qcomtee_msg.h"
 #include "qcomtee_object.h"
 
+struct qcom_tzmem_pool;
+
 /* Flags relating to object reference. */
 #define QCOMTEE_OBJREF_FLAG_TEE		BIT(0)
 #define QCOMTEE_OBJREF_FLAG_USER	BIT(1)
