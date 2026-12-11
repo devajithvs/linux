@@ -174,21 +174,30 @@ static const struct watchdog_ops pm8916_wdt_ops = {
 /*
  * Entry 90 first test (F0731): arm the PMIC PON S2 watchdog at probe and never
  * pet it again. nord4.pmicwd=<seconds> selects it; 0, the default and the
- * daily's value, leaves every timer register untouched. Nothing registers a
- * watchdog device, so no userspace writer can pet or disarm it: the probe is
- * the only actor and the PMIC timer is the only way out.
+ * daily's value, leaves every timer register untouched. nord4.pmicwd=off
+ * clears only the S2 enable bit and reads it back (F0733), the A/B against
+ * the 127-unit arm. Nothing registers a watchdog device, so no userspace
+ * writer can pet or disarm it: the probe is the only actor and the PMIC timer
+ * is the only way out.
  */
 static unsigned int nord4_pmicwd_secs;
+static bool nord4_pmicwd_off;
 
 #ifndef MODULE
 static int __init nord4_pmicwd_setup(char *str)
 {
-	int ret = kstrtouint(str, 0, &nord4_pmicwd_secs);
+	int ret;
 
+	if (!strcmp(str, "off")) {
+		nord4_pmicwd_off = true;
+		return 0;
+	}
+
+	ret = kstrtouint(str, 0, &nord4_pmicwd_secs);
 	if (ret)
 		pr_err("nord4.pmicwd: bad value '%s'\n", str);
 
-	return ret ? 0 : 1;
+	return 0;
 }
 early_param("nord4.pmicwd", nord4_pmicwd_setup);
 #endif
@@ -247,6 +256,20 @@ static int pm8916_wdt_arm_gen3(struct device *dev, struct pm8916_wdt *wdt,
 		 s1, s2, ctl, ctl2);
 	dev_info(dev, "before: PON_REASON=%#x WARM_RESET_REASON=%#x POFF_REASON1=%#x RT_STS=%#x\n",
 		 pon_reason, warm_reason, poff_reason, rt_sts);
+
+	if (nord4_pmicwd_off) {
+		err = regmap_update_bits(wdt->regmap,
+					 base + PON_PMIC_WD_RESET_S2_CTL2_GEN3,
+					 S2_RESET_EN_BIT, 0);
+		if (err)
+			goto write_fail;
+		err = regmap_read(wdt->regmap,
+				  base + PON_PMIC_WD_RESET_S2_CTL2_GEN3, &ctl2);
+		if (err)
+			goto read_fail;
+		dev_info(dev, "disarmed: S2_CTL2=%#x\n", ctl2);
+		return 0;
+	}
 
 	if (!secs) {
 		dev_info(dev, "nord4.pmicwd=0: inert, timers untouched\n");
