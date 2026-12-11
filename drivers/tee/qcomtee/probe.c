@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Fingerprint stage 3g loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3g.md).
+ * Fingerprint stage 3i loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3i.md).
  *
- * One write to debugfs "qcomtee/probe" runs the stage-2 power-up and sensor query, sends the stock flow's 408-byte
- * uff_spi init packet, unloads uff_spi, loads uff_jv once through QTEE's compat app loader (UID 122) and asks the
- * three INIT questions of the object op 0 returns:
+ * One write to debugfs "qcomtee/probe" powers the sensor in the stock driver's order, sends the stock flow's
+ * 408-byte uff_spi init packet, unloads uff_spi, loads uff_jv once through QTEE's compat app loader (UID 122) and
+ * asks the three INIT questions of the object op 0 returns:
  *
- *   1. Power the sensor the way the shipped node describes it (L14B at 3.008 V, reset on TLMM 55, active low,
- *      the JV0307 timing of stage 2), read uff_spi from /var/lib/fingerprint/images/, load it with
- *      loadFromBuffer (op 1) and send module 0, cmd -1; stage 2's proven path, kept in the same boot.
- *   1b. Send fp_spi_init.bin (408 B, /var/lib/fingerprint/ro/) to the uff_spi controller as the stock HAL does:
- *      op 0 sendRequest, request word 0 = 408, the packet as the IO memory object (stage 3e's proven packet).
+ *   1. Power and reset the sensor as its shipped driver does: L14B 3.008 V on, 30 ms, reset low 5 ms, high, 10 ms
+ *      (FP_IOC_ENABLE_POWER + FP_IOC_RESET), read uff_spi from /var/lib/fingerprint/images/ and load it with
+ *      loadFromBuffer (op 1).
+ *   1b. FP_IOC_POWER_RESET (0x4f11) immediately before the send: reset low, L14B off 30+50 ms, on 30+10 ms, reset
+ *      high, 3 ms; then send fp_spi_init.bin (408 B, /var/lib/fingerprint/ro/) to the uff_spi controller as the
+ *      stock HAL does: op 0 sendRequest, request word 0 = 408, the packet as the IO memory object.
  *   2. Unload the uff_spi app controller with op 2 (IQSEEComCompat_unload, what QSEECom_shutdown_app() does),
  *      which keeps the sensor runtime state in TZ; Object release would tear it down.
  *   3. Read the 8,749,144 B uff_jv image, copy it into a 16 MiB qcom_tzmem pool area, align the physical base
@@ -136,10 +137,19 @@ static_assert(ARRAY_SIZE(fp_ta_config_keys) == 62);
 #define FP_TZMEM_SIZE		SZ_16M
 #define FP_REGION_ALIGN		SZ_4M
 
-/* Shipped node: ldo-config = <3008000 3008000 150000>, reset GPIO 55. */
+/*
+ * Shipped node: ldo-config = <3008000 3008000 150000>, reset GPIO 55, delay-time 0. The timings are the stock
+ * driver's: fp_power_on's msleep(30) after the rail (0x4284), fp_hw_reset's 5 ms low + 10 ms settle (0x4678,
+ * 0x4694), and fp_power_reset's reset low, rail off 30+50 ms, rail on 30+10 ms, reset high, 3 ms
+ * (results/fingerprint/2026-12-11-stage3i/01-power-sequence.txt).
+ */
 #define FP_L14B_UV		3008000
-#define FP_RESET_LOW_US		10000
-#define FP_SETTLE_US		10000
+#define FP_RESET_LOW_US		5000
+#define FP_RESET_SETTLE_US	10000
+#define FP_RAIL_SETTLE_MS	30
+#define FP_RAIL_OFF_MS		50
+#define FP_POST_POWER_ON_MS	10
+#define FP_RESET_RELEASE_MS	3
 
 struct fp_sensor {
 	struct regulator *vdd;
@@ -233,12 +243,10 @@ out:
 	return ret;
 }
 
-static int fp_sensor_power_on(void)
+/* vreg_setup(..., 1) with the shipped ldo-config: set the voltage, then enable. */
+static int fp_sensor_rail_on(void)
 {
 	int ret;
-
-	if (!fp_sensor.vdd || !fp_sensor.reset)
-		return -ENODEV;
 
 	ret = regulator_set_voltage(fp_sensor.vdd, FP_L14B_UV, FP_L14B_UV);
 	if (ret) {
@@ -252,14 +260,67 @@ static int fp_sensor_power_on(void)
 		return ret;
 	}
 
+	return 0;
+}
+
+/* FP_IOC_ENABLE_POWER (0x4f07) then FP_IOC_RESET (0x4f02), the stock HAL's startup order. */
+static int fp_sensor_power_on(void)
+{
+	int ret;
+
+	if (!fp_sensor.vdd || !fp_sensor.reset)
+		return -ENODEV;
+
+	ret = fp_sensor_rail_on();
+	if (ret)
+		return ret;
+	msleep(FP_RAIL_SETTLE_MS);
+
 	/* Active low: logical 1 is physical low, the line's shipped state. */
 	gpiod_set_value_cansleep(fp_sensor.reset, 1);
 	usleep_range(FP_RESET_LOW_US, FP_RESET_LOW_US + 100);
 	gpiod_set_value_cansleep(fp_sensor.reset, 0);
-	usleep_range(FP_SETTLE_US, FP_SETTLE_US + 1000);
+	usleep_range(FP_RESET_SETTLE_US, FP_RESET_SETTLE_US + 1000);
 
-	pr_info("fp-stage3g: sensor powered: L14B %d uV, reset low %d ms, settle %d ms\n",
-		FP_L14B_UV, FP_RESET_LOW_US / 1000, FP_SETTLE_US / 1000);
+	pr_info("fp-stage3g: sensor powered: L14B %d uV on %d ms, reset low %d ms, settle %d ms\n",
+		FP_L14B_UV, FP_RAIL_SETTLE_MS, FP_RESET_LOW_US / 1000,
+		FP_RESET_SETTLE_US / 1000);
+
+	return 0;
+}
+
+/*
+ * FP_IOC_POWER_RESET (0x4f11), which the stock HAL issues immediately before the 408-byte block send: assert
+ * reset, rail off for fp_power_off's 30 ms + 50 ms, rail on + 30 ms, 10 ms, release reset, 3 ms.
+ */
+static int fp_sensor_power_reset(void)
+{
+	int ret;
+
+	if (!fp_sensor.vdd || !fp_sensor.reset)
+		return -ENODEV;
+
+	gpiod_set_value_cansleep(fp_sensor.reset, 1);
+	ret = regulator_disable(fp_sensor.vdd);
+	if (ret) {
+		pr_err("fp-stage3g: L14B disable failed: %d\n", ret);
+		return ret;
+	}
+	msleep(FP_RAIL_SETTLE_MS);
+	msleep(FP_RAIL_OFF_MS);
+
+	ret = fp_sensor_rail_on();
+	if (ret)
+		return ret;
+	msleep(FP_RAIL_SETTLE_MS);
+	msleep(FP_POST_POWER_ON_MS);
+
+	gpiod_set_value_cansleep(fp_sensor.reset, 0);
+	msleep(FP_RESET_RELEASE_MS);
+
+	pr_info("fp-stage3g: power reset: reset low, L14B off %d+%d ms, on %d+%d ms, reset high, %d ms\n",
+		FP_RAIL_SETTLE_MS, FP_RAIL_OFF_MS, FP_RAIL_SETTLE_MS,
+		FP_POST_POWER_ON_MS, FP_RESET_RELEASE_MS);
 
 	return 0;
 }
@@ -906,7 +967,15 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 		       FP_SPI_NAME, ret);
 		goto out;
 	}
-	/* Stop the extra uff_spi query so the 408-B packet is the stock flow's only send (stage 3h). */
+	/*
+	 * The stock HAL's last action before this 408-byte block send is FP_IOC_POWER_RESET (0x4f11):
+	 * reset asserted, L14B off, on, reset released (HAL 0x491b4; results/fingerprint/2026-12-11-stage3i/
+	 * 01-power-sequence.txt §2.3, §3). Keep it in that place; no TA command changes.
+	 */
+	if (fp_sensor_power_reset()) {
+		pr_err("fp-stage3g: power reset did not complete; no uff_spi send made\n");
+		goto out;
+	}
 
 	/*
 	 * Stage 3e's one variable: the stock flow sends its 408-byte init packet to uff_spi before the unload
