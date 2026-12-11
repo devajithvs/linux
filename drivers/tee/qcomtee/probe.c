@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Fingerprint stage 3k loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3k.md).
+ * Fingerprint stage 3n loader for the OnePlus Nord 4 (F0723 section 4, check 2).
  *
- * One write to debugfs "qcomtee/probe" performs the stock legacy QSEECom app open/start for uff_spi and uff_jv
- * through the same UID 122 object the load ops use, and sends every TA command to the object that open returns:
+ * One write to debugfs "qcomtee/probe" powers the sensor, loads uff_jv and sends the stock command stream to the
+ * object its start returns. Stage 3n is stage 3k with the whole uff_spi path removed: no loadFromBuffer, no
+ * startApp, no 408-byte packet, no shutdown. That is F0723 section 4 check 2's boot, one variable: whether the
+ * prior applet's use and teardown of the TZ SPI perturbs the second open.
  *
  *   1. Power and reset the sensor as its shipped driver does: L14B 3.008 V on, 30 ms, reset low 5 ms, high, 10 ms
- *      (FP_IOC_ENABLE_POWER + FP_IOC_RESET), read uff_spi from /var/lib/fingerprint/images/, load it with
- *      loadFromBuffer (op 1), then start it with the vendor library's op 2 (see below).
- *   1b. FP_IOC_POWER_RESET (0x4f11) immediately before the send: reset low, L14B off 30+50 ms, on 30+10 ms, reset
- *      high, 3 ms; then send fp_spi_init.bin (408 B, /var/lib/fingerprint/ro/) to the started uff_spi app as the
- *      stock HAL does: op 0 sendRequest, request word 0 = 408, the packet as the IO memory object.
- *   2. Shut uff_spi down on the started app (op 2, what QSEECom_shutdown_app() does), which keeps the sensor
- *      runtime state in TZ; Object release would tear it down.
- *   3. Read the 8,749,144 B uff_jv image, copy it into a 16 MiB qcom_tzmem pool area, align the physical base
+ *      (FP_IOC_ENABLE_POWER + FP_IOC_RESET), then FP_IOC_POWER_RESET (0x4f11): reset low, L14B off 30+50 ms, on
+ *      30+10 ms, reset high, 3 ms. The calls and timings are stage 3k's; nothing is sent between them.
+ *   2. Read the 8,749,144 B uff_jv image, copy it into a 16 MiB qcom_tzmem pool area, align the physical base
  *      up to 4 MiB, expose a 12 MiB region after checking it lies below 4 GiB, and load it with
  *      loadFromRegion (op 0) using the IB app name "uff_jv" as the loader key, the IO image and an OO region
  *      object (the vendor library's own not-preloaded form, libQSEEComAPI 0x97d8). Then start it with op 2
  *      ("uff_jv", then "uff_jv0301" if that fails), the vendor library's name form (0x8d00; decode in
  *      results/fingerprint/2026-12-11-stage3j/).
- *   4. Send INIT_TA_CONFIG (module 2, cmd 2100) to the started uff_jv app, then replay the stock HAL's 62
+ *   3. Send INIT_TA_CONFIG (module 2, cmd 2100) to the started uff_jv app, then replay the stock HAL's 62
  *      GET_TA_CONFIG (2101) requests in capture order, each with its own expected value size, then INIT (2000)
  *      once. If no start succeeds, the load object is used (stage 3i's path) and the log says so. The 2100 sensor
- *      field carries the name the module-0 query returned, as the stock HAL does. Logging covers every request,
- *      ret, result, header status, INIT's cali_state at +0xdc and, in full, every listener request.
+ *      field carries the name stage 3k parsed from the 408-byte uff_spi reply; that reply is gone here, so the
+ *      constant below keeps the field byte-identical (the shipped sensor's own name, F0721). Logging covers every
+ *      request, ret, result, header status, INIT's cali_state at +0xdc and, in full, every listener request.
  *
  * Listener requests. The TA's persist access is served by qseecomd's FS (0xa) and GPFS (0x7000) listeners on
  * stock; this in-kernel client has no way to register one. Every inbound listener request is therefore logged
@@ -60,10 +58,8 @@
 
 /* QTEE compat app loader (IQSEEComCompatAppLoader). */
 #define FP_LOADER_UID		122
-/* loadFromBuffer/loadFromRegion on the app loader; sendRequest on the controller. */
+/* loadFromRegion on the app loader; sendRequest on the controller. */
 #define FP_LOAD_FROM_REGION_OP	0
-#define FP_LOAD_FROM_BUFFER_OP	1
-#define FP_UNLOAD_OP		2
 #define FP_SEND_REQUEST_OP	0
 /*
  * Start an already-loaded app by name: op 2 on the loader, IB name, OB u32 app id, OO app object; the vendor
@@ -77,23 +73,14 @@
 
 /* The loader key: op 0 registers it and op 2 resolves it (stage 3j: a path key does not resolve by name). */
 
-#define FP_SPI_NAME		"uff_spi"
-#define FP_SPI_PATH		"/var/lib/fingerprint/images/uff_spi.img"
-#define FP_SPI_INIT_PATH	"/var/lib/fingerprint/ro/fp_spi_init.bin"
-#define FP_SPI_INIT_LEN		0x198	/* module 0, cmd -1, the stock HAL's 408-byte uff_spi packet */
 #define FP_JV_NAME		"uff_jv"
 #define FP_JV_PATH		"/var/lib/fingerprint/images/uff_jv.img"
-/* MAX_INBOUND_BUFFER_SIZE in shm.c: uff_spi rides an input buffer, uff_jv a region. */
-#define FP_SPI_MAX_SIZE		SZ_4M
+/* MAX_INBOUND_BUFFER_SIZE in shm.c: uff_jv rides a region. */
 #define FP_JV_MAX_SIZE		SZ_16M
 
-/* uff_spi query: module 0, cmd -1, 0x198 bytes, name at +0xd8, TA index at +0xc0. */
-#define FP_QUERY_LEN		0x198
+/* Reply header and payload offsets fp_request() logs. */
 #define FP_QUERY_STATUS		0x10	/* reply header: status */
 #define FP_QUERY_RESULT		0x08	/* payload: TA result */
-#define FP_QUERY_SENSOR_FLAG	0xbc	/* payload: sensor-present count */
-#define FP_QUERY_TA_INDEX	0xc0	/* payload: TA index */
-#define FP_QUERY_NAME		0xd8	/* payload: sensor name, 32 bytes */
 
 /* Stage 3 commands, module 2 (FPCORE), and INIT's calibration state. */
 #define FP_MODULE_FPCORE	2
@@ -108,8 +95,12 @@
 #define FP_CMD_GET_TA_CONFIG_KEY	0x30
 #define FP_CMD_GET_TA_CONFIG_SIZE	0x238
 
-/* The module-0 query's name; the stock HAL copies it to +0x1ec and sends it at 2100 +0x70. */
-static char fp_sensor_name[32] = "jiiov";
+/*
+ * The name the stock HAL copies to +0x1ec and sends at 2100 +0x70. Stage 3k took it from the 408-byte uff_spi
+ * reply; stage 3n sends no uff_spi packet, so it holds the value that reply produced (F0721) and 2100's field
+ * stays byte-identical to stage 3k's.
+ */
+static char fp_sensor_name[32] = "G_OPTICAL_JV0307";
 
 /*
  * Stage 3g: the stock HAL's 62 GET_TA_CONFIG requests in capture order, each with its own expected value size
@@ -172,7 +163,6 @@ static struct dentry *fp_probe_dir;
 static DEFINE_MUTEX(fp_probe_lock);
 /* The boot's single load attempt and the controllers it returned. */
 static bool fp_attempted;
-static struct qcomtee_object *fp_spi_app;
 static struct qcomtee_object *fp_jv_region;
 
 static u32 fp_rd32(const void *p)
@@ -357,59 +347,6 @@ fp_open_loader(struct qcomtee_object_invoke_ctx *oic)
 	qcomtee_object_put(client_env);
 
 	return loader;
-}
-
-/* loadFromBuffer: IB image, IB name, OB dist name, OO controller. */
-static int fp_load_buffer(struct qcomtee *qc, const char *name, const void *img,
-			  size_t len, struct qcomtee_object **ctl)
-{
-	struct qcomtee_object_invoke_ctx *oic;
-	struct qcomtee_object *loader;
-	struct qcomtee_arg u[5] = { 0 };
-	char dist[64] = { 0 };
-	int ret, result = 0;
-
-	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
-	if (!oic)
-		return -ENOMEM;
-
-	loader = fp_open_loader(oic);
-	if (loader == NULL_QCOMTEE_OBJECT) {
-		kfree(oic);
-		return -ENOENT;
-	}
-
-	u[0].b.addr = (void *)img;
-	u[0].b.size = len;
-	u[0].type = QCOMTEE_ARG_TYPE_IB;
-	u[1].b.addr = (void *)name;
-	u[1].b.size = strlen(name);
-	u[1].type = QCOMTEE_ARG_TYPE_IB;
-	u[2].b.addr = dist;
-	u[2].b.size = sizeof(dist);
-	u[2].type = QCOMTEE_ARG_TYPE_OB;
-	u[3].type = QCOMTEE_ARG_TYPE_OO;
-
-	ret = qcomtee_object_do_invoke(oic, loader, FP_LOAD_FROM_BUFFER_OP, u,
-				       &result);
-	pr_info("fp-stage3g: loadFromBuffer \"%s\" (%zu B) ret=%d result=%d dist=\"%s\"\n",
-		name, len, ret, result, dist);
-
-	if (!ret && !result && u[3].o != NULL_QCOMTEE_OBJECT) {
-		*ctl = u[3].o;
-		pr_info("fp-stage3g: loaded \"%s\" controller=%#lx\n", name,
-			(*ctl)->info.qtee_id);
-	} else {
-		if (u[3].o != NULL_QCOMTEE_OBJECT)
-			qcomtee_object_put(u[3].o);
-		if (!ret)
-			ret = -EIO;
-	}
-
-	qcomtee_object_put(loader);
-	kfree(oic);
-
-	return ret;
 }
 
 /*
@@ -763,169 +700,6 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 }
 
 /*
- * Stage 3h: the stock flow's single module-0 408-byte packet's reply is what its HAL parses for the sensor
- * name (HAL 0x4953c-0x49558 -> +0x1ec -> +0x70). Parse the fields the stage-2 query used to fill; keep the
- * stage-2 name when this reply carries none, so the removed extra call is the boot's only variable.
- */
-static void fp_log_spi_init_reply(const u8 *buf)
-{
-	char name[33];
-	int i;
-
-	memcpy(name, buf + FP_QUERY_NAME, sizeof(name) - 1);
-	name[sizeof(name) - 1] = '\0';
-	for (i = 0; i < (int)sizeof(name) - 1 && name[i]; i++)
-		if (!isprint(name[i]))
-			name[i] = '.';
-
-	if (name[0])
-		strscpy(fp_sensor_name, name, sizeof(fp_sensor_name));
-	pr_info("fp-stage3g: 408-B reply sensor \"%s\" ta_index=%u sensor_flag=%u%s\n",
-		name, fp_rd32(buf + FP_QUERY_TA_INDEX),
-		fp_rd32(buf + FP_QUERY_SENSOR_FLAG),
-		name[0] ? "" : " (empty; keeping the stage-2 name)");
-}
-
-/*
- * Stage 3e: the stock flow's 408-byte uff_spi init packet, sent to the SPI controller before its unload.
- * Ace 5 fp_loader.c @ edd6ae7 l.562-608: request word 0 = the blob length, the blob itself as the IO memory object,
- * op 0 sendRequest, the same argument shape fp_request() uses. The packet and its provenance are in
- * results/fingerprint/2026-12-11-stage3e/01-offline-recovery.txt.
- */
-static int fp_send_spi_init(struct qcomtee *qc, struct qcomtee_object *app)
-{
-	struct qcomtee_object_invoke_ctx *oic;
-	struct qcomtee_object *mem = NULL_QCOMTEE_OBJECT;
-	struct tee_shm *shm;
-	struct file *f;
-	u8 req[64] = { 0 }, rsp[64] = { 0 };
-	u8 req_out[64] = { 0 }, rsp_out[64] = { 0 };
-	u32 offsets[4] = { 4, 0, 0, 0 };
-	struct qcomtee_arg u[11] = { 0 };
-	u32 is64 = 1;
-	u8 *buf, sha[32];
-	loff_t pos = 0;
-	ssize_t n;
-	int ret, result = 0, i;
-
-	f = filp_open(FP_SPI_INIT_PATH, O_RDONLY, 0);
-	if (IS_ERR(f)) {
-		pr_err("fp-stage3g: open %s failed: %ld\n", FP_SPI_INIT_PATH,
-		       PTR_ERR(f));
-		return PTR_ERR(f);
-	}
-	if (i_size_read(file_inode(f)) != FP_SPI_INIT_LEN) {
-		pr_err("fp-stage3g: %s is not %d B\n", FP_SPI_INIT_PATH,
-		       FP_SPI_INIT_LEN);
-		fput(f);
-		return -EFBIG;
-	}
-
-	shm = tee_shm_alloc_kernel_buf(qc->ctx, SZ_4K);
-	if (IS_ERR(shm)) {
-		pr_err("fp-stage3g: spi init shm: %ld\n", PTR_ERR(shm));
-		fput(f);
-		return PTR_ERR(shm);
-	}
-	buf = tee_shm_get_va(shm, 0);
-	if (IS_ERR(buf)) {
-		ret = PTR_ERR(buf);
-		fput(f);
-		tee_shm_free(shm);
-		return ret;
-	}
-	memset(buf, 0, SZ_4K);
-	n = kernel_read(f, buf, FP_SPI_INIT_LEN, &pos);
-	fput(f);
-	if (n != FP_SPI_INIT_LEN) {
-		pr_err("fp-stage3g: read %s: %zd of %d B\n", FP_SPI_INIT_PATH, n,
-		       FP_SPI_INIT_LEN);
-		tee_shm_free(shm);
-		return n < 0 ? n : -EIO;
-	}
-
-	ret = fp_sha256(buf, FP_SPI_INIT_LEN, sha);
-	if (ret) {
-		tee_shm_free(shm);
-		return ret;
-	}
-	pr_info("fp-stage3g: spi init %d B sha256=%*phN\n", FP_SPI_INIT_LEN,
-		(int)sizeof(sha), sha);
-	print_hex_dump(KERN_INFO, "fp-stage3g: spi init packet ", DUMP_PREFIX_OFFSET,
-		       16, 1, buf, FP_SPI_INIT_LEN, false);
-
-	fp_wr32(req, FP_SPI_INIT_LEN);	/* sendRequest request word 0 (l.587) */
-
-	ret = qcomtee_memobj_kernel_buf(&mem, shm);
-	if (ret) {
-		tee_shm_free(shm);
-		return ret;
-	}
-	/* Our reference keeps the reply mapped after the invoke hands one to QTEE. */
-	qcomtee_object_get(mem);
-
-	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
-	if (!oic) {
-		qcomtee_object_put(mem);
-		qcomtee_object_put(mem);
-		return -ENOMEM;
-	}
-
-	if (typeof_qcomtee_object(app) != QCOMTEE_OBJECT_TYPE_TEE) {
-		pr_err("fp-stage3g: spi init: the controller is not a QTEE object\n");
-		qcomtee_object_put(mem);
-		qcomtee_object_put(mem);
-		kfree(oic);
-		return -EINVAL;
-	}
-
-	u[0].type = QCOMTEE_ARG_TYPE_IB;
-	u[0].b.addr = req;
-	u[0].b.size = sizeof(req);
-	u[1].type = QCOMTEE_ARG_TYPE_IB;
-	u[1].b.addr = rsp;
-	u[1].b.size = sizeof(rsp);
-	u[2].type = QCOMTEE_ARG_TYPE_IB;
-	u[2].b.addr = offsets;
-	u[2].b.size = sizeof(offsets);
-	u[3].type = QCOMTEE_ARG_TYPE_IB;
-	u[3].b.addr = &is64;
-	u[3].b.size = sizeof(is64);
-	u[4].type = QCOMTEE_ARG_TYPE_OB;
-	u[4].b.addr = req_out;
-	u[4].b.size = sizeof(req_out);
-	u[5].type = QCOMTEE_ARG_TYPE_OB;
-	u[5].b.addr = rsp_out;
-	u[5].b.size = sizeof(rsp_out);
-	for (i = 6; i < 10; i++) {
-		u[i].type = QCOMTEE_ARG_TYPE_IO;
-		u[i].o = NULL_QCOMTEE_OBJECT;
-	}
-	u[6].o = mem;
-
-	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u,
-				       &result);
-	pr_info("fp-stage3g: spi init ret=%d result=%d status=%u payload_result=%d\n",
-		ret, result, fp_rd32(req_out + FP_QUERY_STATUS),
-		(int)fp_rd32(buf + FP_QUERY_RESULT));
-	pr_info("fp-stage3g: spi init reply header %*phN\n",
-		(int)sizeof(rsp_out), rsp_out);
-	if (!ret && !result) {
-		print_hex_dump(KERN_INFO, "fp-stage3g: spi init reply ",
-			       DUMP_PREFIX_OFFSET, 16, 1, buf, 0x80, false);
-		fp_log_spi_init_reply(buf);
-	} else {
-		pr_err("fp-stage3g: spi init did not complete; reply not parsed\n");
-	}
-
-	/* Drop our reference; the one handed to the invoke belongs to QTEE. */
-	qcomtee_object_put(mem);
-	kfree(oic);
-
-	return ret ? ret : (result ? -EIO : 0);
-}
-
-/*
  * Every inbound request QTEE makes to an object the kernel does not host: log what it is, where it points,
  * and let core.c answer QCOMTEE_MSG_ERROR_UNAVAIL. No file is opened and no byte is read or written.
  */
@@ -962,41 +736,12 @@ void qcomtee_fp_listener_request(struct qcomtee_object_invoke_ctx *oic,
 	pr_info("fp-stage3g: listener request refused: no service registered, nothing read or written\n");
 }
 
-/*
- * Unload an app controller: op 2 on the controller with no arguments
- * (IQSEEComCompat_unload, what QSEECom_shutdown_app() does). It keeps the TA
- * runtime state in TZ; Object release (0xffff) would tear the sensor instance
- * down (Ace 5 FINDINGS.md @ edd6ae7 l.529 and fp_loader.c l.617-638).
- */
-static int fp_unload(struct qcomtee *qc, struct qcomtee_object *ctl)
-{
-	struct qcomtee_object_invoke_ctx *oic;
-	struct qcomtee_arg u[1] = { { .type = QCOMTEE_ARG_TYPE_INV } };
-	int ret, result = 0;
-
-	if (!ctl)
-		return -ENODEV;
-
-	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
-	if (!oic)
-		return -ENOMEM;
-
-	ret = qcomtee_object_do_invoke(oic, ctl, FP_UNLOAD_OP, u, &result);
-	pr_info("fp-stage3g: unload controller=%#lx ret=%d result=%d\n",
-		ctl->info.qtee_id, ret, result);
-	kfree(oic);
-
-	return ret ? ret : (result ? -EIO : 0);
-}
-
 static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 			      size_t count, loff_t *ppos)
 {
 	struct qcomtee *qc = file->private_data;
 	void *img = NULL;
 	size_t len = 0;
-	struct qcomtee_object *spi_started = NULL_QCOMTEE_OBJECT;
-	struct qcomtee_object *spi_app;
 	struct qcomtee_object *jv_started = NULL_QCOMTEE_OBJECT;
 	struct qcomtee_object *jv_app;
 	u8 sha[32];
@@ -1020,66 +765,14 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 
-	/* uff_spi through loadFromBuffer; its only send is the stock 408-byte packet below (stage 3h). */
-	ret = fp_read_ta(FP_SPI_PATH, FP_SPI_MAX_SIZE, &img, &len, sha);
-	if (ret) {
-		pr_err("fp-stage3g: no uff_spi image; no TZ call made\n");
-		goto out;
-	}
-	pr_info("fp-stage3g: image %s %zu B sha256=%*phN\n", FP_SPI_PATH, len,
-		(int)sizeof(sha), sha);
-
-	ret = fp_load_buffer(qc, FP_SPI_NAME, img, len, &fp_spi_app);
-	kvfree(img);
-	img = NULL;
-	if (ret || fp_spi_app == NULL_QCOMTEE_OBJECT) {
-		pr_err("fp-stage3g: \"%s\" not loaded (%d); uff_jv is skipped\n",
-		       FP_SPI_NAME, ret);
-		goto out;
-	}
-
 	/*
-	 * Stage 3j: the stock HAL starts the app by name before using it (QSEECom_start_app -> UID 122 op 2,
-	 * libQSEEComAPI 0x8d00); the load op's object is a different handle. Use the started object when the
-	 * loader returns one, and say which object carries the send.
-	 */
-	ret = fp_start_app(qc, FP_SPI_NAME, &spi_started);
-	if (ret)
-		pr_err("fp-stage3g: \"%s\" start failed (%d); sending to the op-1 object\n",
-		       FP_SPI_NAME, ret);
-	spi_app = spi_started != NULL_QCOMTEE_OBJECT ? spi_started : fp_spi_app;
-	pr_info("fp-stage3g: uff_spi send handle=%s object=%#lx\n",
-		spi_started != NULL_QCOMTEE_OBJECT ? "start" : "load",
-		spi_app->info.qtee_id);
-	/*
-	 * The stock HAL's last action before this 408-byte block send is FP_IOC_POWER_RESET (0x4f11):
-	 * reset asserted, L14B off, on, reset released (HAL 0x491b4; results/fingerprint/2026-12-11-stage3i/
-	 * 01-power-sequence.txt §2.3, §3). Keep it in that place; no TA command changes.
+	 * Stage 3n: the uff_spi path is gone: no loadFromBuffer, no startApp, no 408-byte packet, no shutdown.
+	 * The sensor power/reset call is stage 3k's and stays where stage 3k made it (F0723 section 4 check 2).
 	 */
 	if (fp_sensor_power_reset()) {
-		pr_err("fp-stage3g: power reset did not complete; no uff_spi send made\n");
+		pr_err("fp-stage3g: power reset did not complete; no uff_jv load made\n");
 		goto out;
 	}
-
-	/*
-	 * Stage 3e's one variable: the stock flow sends its 408-byte init packet to uff_spi before the unload
-	 * (Ace 5 FINDINGS.md l.496-502). Log the result and continue either way; the 3d sequence is unchanged.
-	 */
-	if (fp_send_spi_init(qc, spi_app))
-		pr_err("fp-stage3g: uff_spi init packet did not complete; unloading anyway\n");
-
-	/*
-	 * The vendor order (Ace 5 fp_loader.c l.641-700): shut the SPI app down on its started object (op 2, not
-	 * Object release), then load uff_jv keyed by its app name and start it from the same loader.
-	 */
-	if (fp_unload(qc, spi_app))
-		pr_err("fp-stage3g: uff_spi unload did not complete; continuing\n");
-	if (spi_started != NULL_QCOMTEE_OBJECT) {
-		qcomtee_object_put(spi_started);
-		spi_started = NULL_QCOMTEE_OBJECT;
-	}
-	qcomtee_object_put(fp_spi_app);
-	fp_spi_app = NULL_QCOMTEE_OBJECT;
 	msleep(500);
 
 	ret = fp_read_ta(FP_JV_PATH, FP_JV_MAX_SIZE, &img, &len, sha);
@@ -1167,8 +860,6 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 out:
 	if (jv_started != NULL_QCOMTEE_OBJECT)
 		qcomtee_object_put(jv_started);
-	if (spi_started != NULL_QCOMTEE_OBJECT)
-		qcomtee_object_put(spi_started);
 	kvfree(img);
 	mutex_unlock(&fp_probe_lock);
 
@@ -1275,8 +966,6 @@ void qcomtee_fp_probe_init(struct qcomtee *qc)
 
 void qcomtee_fp_probe_exit(void)
 {
-	qcomtee_object_put(fp_spi_app);
-	fp_spi_app = NULL_QCOMTEE_OBJECT;
 	qcomtee_object_put(fp_jv_region);
 	fp_jv_region = NULL_QCOMTEE_OBJECT;
 	debugfs_remove_recursive(fp_probe_dir);
