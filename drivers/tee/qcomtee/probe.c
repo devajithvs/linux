@@ -488,7 +488,7 @@ static void fp_fill_ta_config(u8 *buf, u32 len, const void *arg)
 	 * query's reply, HAL 0x4953c-0x49558 -> +0x1ec -> +0x70), boot state (ro.boot.vbmeta.device_state).
 	 */
 	strscpy(buf + 0x30, "24211", 0x20);
-	strscpy(buf + 0x50, "TIANMA", 0x20);
+	strscpy(buf + 0x50, "TM", 0x20);
 	strscpy(buf + 0x70, fp_sensor_name, 0x20);
 	strscpy(buf + 0x90, "NULL", 0x20);
 }
