@@ -32,9 +32,43 @@
 #define PON_PMIC_WD_RESET_PET		0x58
 #define WATCHDOG_PET_BIT		BIT(0)
 
+/*
+ * Gen3 PON (the PMK8550 PBS block at 0x800). The register layout, the 7-bit
+ * timers and the S1/S2 split are those of the released OPLUS pmicwd driver
+ * (qcom_pmicwd.h: QPNP_PON_GEN3_WD_RST_S1_TIMER .. +0x4c, ..._RST_PET +0x50,
+ * QPNP_PON_WD_S1/S2_TIMER_MASK 0x7F, QPNP_PON_S2_CNTL_TYPE_MASK 0xF,
+ * QPNP_PON_WD_EN BIT(7); qcom_pmicwd.c: qpnp_pon_wd_timer()).
+ */
+#define PON_PERPH_SUBTYPE		0x05
+#define PON_GEN3_PBS			0x08
+
+#define PON_PMIC_WD_RESET_S1_TIMER_GEN3	0x4c
+#define PON_PMIC_WD_RESET_S2_TIMER_GEN3	0x4d
+#define PON_PMIC_WD_RESET_S2_CTL_GEN3	0x4e
+#define PON_PMIC_WD_RESET_S2_CTL2_GEN3	0x4f
+#define PON_PMIC_WD_RESET_PET_GEN3	0x50
+#define PON_GEN3_TIMER_MASK		0x7f
+#define PON_S2_CNTL_TYPE_MASK		0x0f
+
+/*
+ * Gen3 reason registers: downstream qpnp-power-on.c addresses PON_REASON1 at
+ * PON_OFFSET(subtype, 0x8, 0xC0), the warm-reset reason at 0xC2 and the POFF
+ * reason at 0xC5 for every non-gen1 subtype; RT_STS stays at 0x10.
+ */
+#define PON_PON_REASON1_GEN3		0xc0
+#define PON_WARM_RESET_REASON1_GEN3	0xc2
+#define PON_POFF_REASON1_GEN3		0xc5
+
 #define PM8916_WDT_DEFAULT_TIMEOUT	32
 #define PM8916_WDT_MIN_TIMEOUT		1
 #define PM8916_WDT_MAX_TIMEOUT		127
+
+struct pm8916_wdt_data {
+	bool gen3;
+};
+
+static const struct pm8916_wdt_data pm8916_wdt_data = { };
+static const struct pm8916_wdt_data pmk8550_pbs_wdt_data = { .gen3 = true };
 
 struct pm8916_wdt {
 	struct regmap *regmap;
@@ -137,8 +171,177 @@ static const struct watchdog_ops pm8916_wdt_ops = {
 	.set_pretimeout = pm8916_wdt_set_pretimeout,
 };
 
+/*
+ * Entry 90 first test (F0731): arm the PMIC PON S2 watchdog at probe and never
+ * pet it again. nord4.pmicwd=<seconds> selects it; 0, the default and the
+ * daily's value, leaves every timer register untouched. Nothing registers a
+ * watchdog device, so no userspace writer can pet or disarm it: the probe is
+ * the only actor and the PMIC timer is the only way out.
+ */
+static unsigned int nord4_pmicwd_secs;
+
+#ifndef MODULE
+static int __init nord4_pmicwd_setup(char *str)
+{
+	int ret = kstrtouint(str, 0, &nord4_pmicwd_secs);
+
+	if (ret)
+		pr_err("nord4.pmicwd: bad value '%s'\n", str);
+
+	return ret ? 0 : 1;
+}
+early_param("nord4.pmicwd", nord4_pmicwd_setup);
+#endif
+
+static int pm8916_wdt_arm_gen3(struct device *dev, struct pm8916_wdt *wdt,
+			       struct device *parent)
+{
+	unsigned int subtype, s1, s2, ctl, ctl2;
+	unsigned int rb_s1, rb_s2, rb_ctl, rb_ctl2;
+	unsigned int pon_reason, warm_reason, poff_reason, rt_sts;
+	unsigned int secs = READ_ONCE(nord4_pmicwd_secs);
+	unsigned int exp_s1, exp_s2;
+	u32 base;
+	int err;
+
+	err = of_property_read_u32_index(parent->of_node, "reg", 1, &base);
+	if (err)
+		return dev_err_probe(dev, err, "no pbs reg in the PON parent\n");
+
+	err = regmap_read(wdt->regmap, base + PON_PERPH_SUBTYPE, &subtype);
+	if (err)
+		goto read_fail;
+	dev_info(dev, "PON base %#x subtype %#x\n", base, subtype);
+	if (subtype != PON_GEN3_PBS) {
+		dev_err(dev, "subtype %#x is not gen3 PBS (%#x), timers untouched\n",
+			subtype, PON_GEN3_PBS);
+		return 0;
+	}
+
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S1_TIMER_GEN3, &s1);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_TIMER_GEN3, &s2);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_CTL_GEN3, &ctl);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_CTL2_GEN3, &ctl2);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_PON_REASON1_GEN3, &pon_reason);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_WARM_RESET_REASON1_GEN3, &warm_reason);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_POFF_REASON1_GEN3, &poff_reason);
+	if (err)
+		goto read_fail;
+	err = regmap_read(wdt->regmap, base + PON_INT_RT_STS, &rt_sts);
+	if (err)
+		goto read_fail;
+
+	dev_info(dev, "before: S1=%#x S2=%#x S2_CTL=%#x S2_CTL2=%#x\n",
+		 s1, s2, ctl, ctl2);
+	dev_info(dev, "before: PON_REASON=%#x WARM_RESET_REASON=%#x POFF_REASON1=%#x RT_STS=%#x\n",
+		 pon_reason, warm_reason, poff_reason, rt_sts);
+
+	if (!secs) {
+		dev_info(dev, "nord4.pmicwd=0: inert, timers untouched\n");
+		return 0;
+	}
+	if (secs > 2 * PON_GEN3_TIMER_MASK) {
+		dev_err(dev, "nord4.pmicwd=%u exceeds %u\n", secs,
+			2 * PON_GEN3_TIMER_MASK);
+		return -EINVAL;
+	}
+
+	/* The stock pmicwd split: S2 up to 127 s, then S1 for the rest. */
+	exp_s2 = min(secs, (unsigned int)PON_GEN3_TIMER_MASK);
+	exp_s1 = secs - exp_s2;
+
+	err = regmap_update_bits(wdt->regmap,
+				 base + PON_PMIC_WD_RESET_S2_TIMER_GEN3,
+				 PON_GEN3_TIMER_MASK, exp_s2);
+	if (err)
+		goto write_fail;
+	err = regmap_update_bits(wdt->regmap,
+				 base + PON_PMIC_WD_RESET_S1_TIMER_GEN3,
+				 PON_GEN3_TIMER_MASK, exp_s1);
+	if (err)
+		goto write_fail;
+	/*
+	 * RESET_TYPE_HARD = 0x07, never SHUTDOWN = 0x04: qcom_pmicwd.c passes
+	 * PON_POWER_OFF_HARD_RESET, which is PON_POWER_OFF_TYPE_HARD_RESET =
+	 * 0x07 in include/dt-bindings/input/qcom,qpnp-power-on.h.
+	 */
+	err = regmap_update_bits(wdt->regmap,
+				 base + PON_PMIC_WD_RESET_S2_CTL_GEN3,
+				 PON_S2_CNTL_TYPE_MASK, RESET_TYPE_HARD);
+	if (err)
+		goto write_fail;
+	err = regmap_update_bits(wdt->regmap,
+				 base + PON_PMIC_WD_RESET_S2_CTL2_GEN3,
+				 S2_RESET_EN_BIT, S2_RESET_EN_BIT);
+	if (err)
+		goto write_fail;
+	err = regmap_update_bits(wdt->regmap,
+				 base + PON_PMIC_WD_RESET_PET_GEN3,
+				 WATCHDOG_PET_BIT, WATCHDOG_PET_BIT);
+	if (err)
+		goto write_fail;
+
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S1_TIMER_GEN3, &rb_s1);
+	if (err)
+		goto rb_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_TIMER_GEN3, &rb_s2);
+	if (err)
+		goto rb_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_CTL_GEN3, &rb_ctl);
+	if (err)
+		goto rb_fail;
+	err = regmap_read(wdt->regmap, base + PON_PMIC_WD_RESET_S2_CTL2_GEN3, &rb_ctl2);
+	if (err)
+		goto rb_fail;
+
+	if ((rb_s1 & PON_GEN3_TIMER_MASK) != exp_s1 ||
+	    (rb_s2 & PON_GEN3_TIMER_MASK) != exp_s2 ||
+	    (rb_ctl & PON_S2_CNTL_TYPE_MASK) != RESET_TYPE_HARD ||
+	    (rb_ctl2 & S2_RESET_EN_BIT) != S2_RESET_EN_BIT) {
+		dev_emerg(dev, "readback S1=%#x S2=%#x S2_CTL=%#x S2_CTL2=%#x, expected %#x %#x %#x %#x: disabling\n",
+			  rb_s1, rb_s2, rb_ctl, rb_ctl2, exp_s1, exp_s2,
+			  (unsigned int)RESET_TYPE_HARD,
+			  (unsigned int)S2_RESET_EN_BIT);
+		regmap_update_bits(wdt->regmap,
+				   base + PON_PMIC_WD_RESET_S2_CTL2_GEN3,
+				   S2_RESET_EN_BIT, 0);
+		return -EIO;
+	}
+
+	dev_info(dev, "armed: S1=%u S2=%u S2_CTL=%#x S2_CTL2=%#x, reset in %us, PET once, no further pet\n",
+		 exp_s1, exp_s2, rb_ctl, rb_ctl2, secs);
+	return 0;
+
+rb_fail:
+	dev_emerg(dev, "readback failed (%d): disabling\n", err);
+	regmap_update_bits(wdt->regmap, base + PON_PMIC_WD_RESET_S2_CTL2_GEN3,
+			   S2_RESET_EN_BIT, 0);
+	return err;
+
+write_fail:
+	dev_err(dev, "register write failed: %d\n", err);
+	return err;
+
+read_fail:
+	dev_err(dev, "register read failed: %d\n", err);
+	return err;
+}
+
 static int pm8916_wdt_probe(struct platform_device *pdev)
 {
+	const struct pm8916_wdt_data *data;
 	struct device *dev = &pdev->dev;
 	struct pm8916_wdt *wdt;
 	struct device *parent;
@@ -163,6 +366,10 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to locate regmap\n");
 		return -ENODEV;
 	}
+
+	data = of_device_get_match_data(dev);
+	if (data && data->gen3)
+		return pm8916_wdt_arm_gen3(dev, wdt, parent);
 
 	err = device_property_read_u32(parent, "reg", &wdt->baseaddr);
 	if (err) {
@@ -257,7 +464,8 @@ static SIMPLE_DEV_PM_OPS(pm8916_wdt_pm_ops, pm8916_wdt_suspend,
 			 pm8916_wdt_resume);
 
 static const struct of_device_id pm8916_wdt_id_table[] = {
-	{ .compatible = "qcom,pm8916-wdt" },
+	{ .compatible = "qcom,pm8916-wdt", .data = &pm8916_wdt_data },
+	{ .compatible = "qcom,pmk8550-pbs-wdt", .data = &pmk8550_pbs_wdt_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, pm8916_wdt_id_table);

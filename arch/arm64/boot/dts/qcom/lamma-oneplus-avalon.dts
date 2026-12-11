@@ -1249,6 +1249,20 @@
 };
 
 /*
+ * Entry 90 first test (F0731): the PMK8550 PBS block's S2 watchdog, at the
+ * PON's second reg (0x800). The driver arms it only when the cmdline carries
+ * nord4.pmicwd=<seconds>; with no parameter it reads the subtype and leaves
+ * every timer register untouched. The production node's compatible is
+ * oplus,pmicwd_qpnp-power-on; this is the same register block behind a
+ * mainline driver.
+ */
+&pmk8550_pon {
+	watchdog {
+		compatible = "qcom,pmk8550-pbs-wdt";
+	};
+};
+
+/*
  * The rear flash is the PMXR2230's flash-LED module, which the downstream
  * board leaves enabled (vendor/qcom/proprietary/devicetree/qcom/cliffs-mtp.dtsi:104-106)
  * and the stock camera overlays drive as two LEDs. Two measurements fix the
