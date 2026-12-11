@@ -635,7 +635,12 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 	return ret ? ret : (result ? -EIO : 0);
 }
 
-static void fp_log_query_reply(const u8 *buf)
+/*
+ * Stage 3h: the stock flow's single module-0 408-byte packet's reply is what its HAL parses for the sensor
+ * name (HAL 0x4953c-0x49558 -> +0x1ec -> +0x70). Parse the fields the stage-2 query used to fill; keep the
+ * stage-2 name when this reply carries none, so the removed extra call is the boot's only variable.
+ */
+static void fp_log_spi_init_reply(const u8 *buf)
 {
 	char name[33];
 	int i;
@@ -646,23 +651,12 @@ static void fp_log_query_reply(const u8 *buf)
 		if (!isprint(name[i]))
 			name[i] = '.';
 
-	strscpy(fp_sensor_name, name, sizeof(fp_sensor_name));
-	pr_info("fp-stage3g: sensor \"%s\" ta_index=%u sensor_flag=%u\n", name,
-		fp_rd32(buf + FP_QUERY_TA_INDEX),
-		fp_rd32(buf + FP_QUERY_SENSOR_FLAG));
-}
-
-static int fp_query(struct qcomtee *qc, struct qcomtee_object *app)
-{
-	u8 reply[FP_QUERY_LEN] = { 0 };
-	int ret;
-
-	ret = fp_request(qc, app, "uff_spi query(-1)", (u32)-1, FP_QUERY_LEN, true,
-			 NULL, NULL, reply, sizeof(reply));
-	if (!ret)
-		fp_log_query_reply(reply);
-
-	return ret;
+	if (name[0])
+		strscpy(fp_sensor_name, name, sizeof(fp_sensor_name));
+	pr_info("fp-stage3g: 408-B reply sensor \"%s\" ta_index=%u sensor_flag=%u%s\n",
+		name, fp_rd32(buf + FP_QUERY_TA_INDEX),
+		fp_rd32(buf + FP_QUERY_SENSOR_FLAG),
+		name[0] ? "" : " (empty; keeping the stage-2 name)");
 }
 
 /*
@@ -789,11 +783,13 @@ static int fp_send_spi_init(struct qcomtee *qc, struct qcomtee_object *app)
 		(int)fp_rd32(buf + FP_QUERY_RESULT));
 	pr_info("fp-stage3g: spi init reply header %*phN\n",
 		(int)sizeof(rsp_out), rsp_out);
-	if (!ret && !result)
+	if (!ret && !result) {
 		print_hex_dump(KERN_INFO, "fp-stage3g: spi init reply ",
 			       DUMP_PREFIX_OFFSET, 16, 1, buf, 0x80, false);
-	else
+		fp_log_spi_init_reply(buf);
+	} else {
 		pr_err("fp-stage3g: spi init did not complete; reply not parsed\n");
+	}
 
 	/* Drop our reference; the one handed to the invoke belongs to QTEE. */
 	qcomtee_object_put(mem);
@@ -893,7 +889,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 
-	/* Stage 2's proven pair: uff_spi through loadFromBuffer, then the sensor query. */
+	/* uff_spi through loadFromBuffer; its only send is the stock 408-byte packet below (stage 3h). */
 	ret = fp_read_ta(FP_SPI_PATH, FP_SPI_MAX_SIZE, &img, &len, sha);
 	if (ret) {
 		pr_err("fp-stage3g: no uff_spi image; no TZ call made\n");
@@ -910,8 +906,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 		       FP_SPI_NAME, ret);
 		goto out;
 	}
-	if (fp_query(qc, fp_spi_app))
-		pr_err("fp-stage3g: uff_spi query did not complete\n");
+	/* Stop the extra uff_spi query so the 408-B packet is the stock flow's only send (stage 3h). */
 
 	/*
 	 * Stage 3e's one variable: the stock flow sends its 408-byte init packet to uff_spi before the unload
