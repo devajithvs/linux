@@ -46,6 +46,9 @@ struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
 /* Fingerprint stage 2 loader (probe.c): debugfs "probe" under "qcomtee". */
 void qcomtee_fp_probe_init(struct qcomtee *qc);
 void qcomtee_fp_probe_exit(void);
+/* Fingerprint stage 3: log and refuse every inbound listener request. */
+void qcomtee_fp_listener_request(struct qcomtee_object_invoke_ctx *oic,
+				 struct qcomtee_msg_callback *msg);
 
 struct tee_shm_pool *qcomtee_shm_pool_alloc(void);
 void qcomtee_msg_buffers_free(struct qcomtee_object_invoke_ctx *oic);
@@ -176,6 +179,20 @@ int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
  */
 int qcomtee_memobj_kernel_buf(struct qcomtee_object **object,
 			      struct tee_shm *shm);
+
+/**
+ * qcomtee_memobj_kernel_tzmem() - Wrap a TZ memory region in a memory object.
+ * @object: object returned.
+ * @pool: TZ memory pool that owns @base.
+ * @base: allocation freed on release.
+ * @aligned: 4 MiB-aligned start inside @base.
+ * @size: length of the exposed region.
+ *
+ * Return: On success return 0 or <0 on failure.
+ */
+int qcomtee_memobj_kernel_tzmem(struct qcomtee_object **object,
+				struct qcom_tzmem_pool *pool,
+				void *base, void *aligned, size_t size);
 
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,

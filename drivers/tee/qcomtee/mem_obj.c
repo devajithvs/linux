@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/mm.h>
 
 #include "qcomtee.h"
@@ -35,6 +36,9 @@
 struct qcomtee_mem_object {
 	struct qcomtee_object object;
 	struct tee_shm *shm;
+	/* TZ-memory alternative to tee_shm, for an image above the SHM cap. */
+	struct qcom_tzmem_pool *tzmem_pool;
+	void *tzmem_base;
 	/* QTEE requires these felids to be page aligned. */
 	phys_addr_t paddr; /* Physical address of range. */
 	size_t size; /* Size of the range. */
@@ -64,8 +68,13 @@ static void qcomtee_mem_object_release(struct qcomtee_object *object)
 {
 	struct qcomtee_mem_object *mem_object = to_qcomtee_mem_object(object);
 
-	/* Matching get is in qcomtee_memobj_param_to_object(). */
-	tee_shm_put(mem_object->shm);
+	if (mem_object->shm) {
+		/* Matching get is in qcomtee_memobj_param_to_object(). */
+		tee_shm_put(mem_object->shm);
+	} else {
+		qcom_tzmem_free(mem_object->tzmem_base);
+		qcom_tzmem_pool_free(mem_object->tzmem_pool);
+	}
 	kfree(mem_object);
 }
 
@@ -157,6 +166,50 @@ int qcomtee_memobj_kernel_buf(struct qcomtee_object **object,
 	return 0;
 }
 
+/**
+ * qcomtee_memobj_kernel_tzmem() - Wrap a TZ memory region in a memory object.
+ * @object: object returned.
+ * @pool: TZ memory pool that owns @base.
+ * @base: allocation returned by qcom_tzmem_alloc(), freed on release.
+ * @aligned: 4 MiB-aligned start inside @base, exposed to QTEE.
+ * @size: length of the exposed region.
+ *
+ * The in-kernel twin of qcomtee_memobj_kernel_buf() for an image above the
+ * 4 MiB inbound-message cap: the pool area is already SHM-bridged by
+ * qcom_tzmem_init_area(), so QTEE maps @aligned directly. On success the
+ * object owns @base and @pool; releasing it frees both
+ * (drivers/tee/qcomtee/probe.c, docs/plans/fingerprint-stage3.md).
+ *
+ * Return: On success return 0 or <0 on failure.
+ */
+int qcomtee_memobj_kernel_tzmem(struct qcomtee_object **object,
+				struct qcom_tzmem_pool *pool,
+				void *base, void *aligned, size_t size)
+{
+	struct qcomtee_mem_object *mem_object __free(kfree) =
+		kzalloc_obj(*mem_object);
+	int err;
+
+	if (!mem_object)
+		return -ENOMEM;
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops, "tzmem-%zu",
+				       size);
+	if (err)
+		return err;
+
+	mem_object->paddr = qcom_tzmem_to_phys(aligned);
+	mem_object->size = size;
+	mem_object->tzmem_pool = pool;
+	mem_object->tzmem_base = base;
+
+	*object = &no_free_ptr(mem_object)->object;
+
+	return 0;
+}
+
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,
 				     struct qcomtee_object *object,
@@ -165,8 +218,8 @@ int qcomtee_memobj_param_from_object(struct tee_param *param,
 	struct qcomtee_mem_object *mem_object;
 
 	mem_object = to_qcomtee_mem_object(object);
-	/* Sure if the memobj is in a same context it is originated from. */
-	if (mem_object->shm->ctx != ctx)
+	/* A tzmem object has no userspace context to return it to. */
+	if (!mem_object->shm || mem_object->shm->ctx != ctx)
 		return -EINVAL;
 
 	param->u.objref.id = mem_object->shm->id;

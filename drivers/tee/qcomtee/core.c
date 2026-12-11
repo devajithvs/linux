@@ -34,9 +34,15 @@ int qcomtee_next_arg_type(struct qcomtee_arg *u, int i,
  * QTEE expects IDs with QCOMTEE_MSG_OBJECT_NS_BIT set for objects of
  * QCOMTEE_OBJECT_TYPE_CB type. The first ID with QCOMTEE_MSG_OBJECT_NS_BIT
  * set is reserved for the primordial object.
+ *
+ * The lower bits of a local object ID are QTEE's server id. QTEE reserves 0x0
+ * for the primordial object and 0x1/0x2 for its region/mapping objects; a
+ * memory object numbered in that range is rejected on loadFromRegion with
+ * INVALID_BUFFER (10). Callback objects therefore start at 0x10, the range the
+ * Ace 5 (same QTEE 5.2.0) uses (docs/plans/fingerprint-stage3.md §3).
  */
 #define QCOMTEE_OBJECT_PRIMORDIAL (QCOMTEE_MSG_OBJECT_NS_BIT)
-#define QCOMTEE_OBJECT_ID_START (QCOMTEE_OBJECT_PRIMORDIAL + 1)
+#define QCOMTEE_OBJECT_ID_START (QCOMTEE_OBJECT_PRIMORDIAL + 0x10)
 #define QCOMTEE_OBJECT_ID_END (U32_MAX)
 
 #define QCOMTEE_OBJECT_SET(p, type, ...) \
@@ -630,12 +636,14 @@ static void qcomtee_cb_object_invoke(struct qcomtee_object_invoke_ctx *oic,
 	/* QTEE cannot invoke a NULL object or objects it hosts. */
 	if (qcomtee_object_type(object_id) == QCOMTEE_OBJECT_TYPE_NULL ||
 	    qcomtee_object_type(object_id) == QCOMTEE_OBJECT_TYPE_TEE) {
+		qcomtee_fp_listener_request(oic, msg);
 		errno = -EINVAL;
 		goto out;
 	}
 
 	object = qcomtee_local_object_get(oic, object_id);
 	if (object == NULL_QCOMTEE_OBJECT) {
+		qcomtee_fp_listener_request(oic, msg);
 		errno = -EINVAL;
 		goto out;
 	}
