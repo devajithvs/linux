@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Fingerprint stage 3j loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3j.md).
+ * Fingerprint stage 3k loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3k.md).
  *
  * One write to debugfs "qcomtee/probe" performs the stock legacy QSEECom app open/start for uff_spi and uff_jv
  * through the same UID 122 object the load ops use, and sends every TA command to the object that open returns:
@@ -15,9 +15,10 @@
  *      runtime state in TZ; Object release would tear it down.
  *   3. Read the 8,749,144 B uff_jv image, copy it into a 16 MiB qcom_tzmem pool area, align the physical base
  *      up to 4 MiB, expose a 12 MiB region after checking it lies below 4 GiB, and load it with
- *      loadFromRegion (op 0) using the IB region path "/odm/vendor/firmware/uff_jv", the IO image and an OO
- *      region object. Then start it with op 2 ("uff_jv", then "uff_jv0301" if that fails), the vendor library's
- *      name form (libQSEEComAPI 0x8d00; decode in results/fingerprint/2026-12-11-stage3j/).
+ *      loadFromRegion (op 0) using the IB app name "uff_jv" as the loader key, the IO image and an OO region
+ *      object (the vendor library's own not-preloaded form, libQSEEComAPI 0x97d8). Then start it with op 2
+ *      ("uff_jv", then "uff_jv0301" if that fails), the vendor library's name form (0x8d00; decode in
+ *      results/fingerprint/2026-12-11-stage3j/).
  *   4. Send INIT_TA_CONFIG (module 2, cmd 2100) to the started uff_jv app, then replay the stock HAL's 62
  *      GET_TA_CONFIG (2101) requests in capture order, each with its own expected value size, then INIT (2000)
  *      once. If no start succeeds, the load object is used (stage 3i's path) and the log says so. The 2100 sensor
@@ -74,8 +75,7 @@
 #define FP_APP_SB_LEN		0x80
 #define FP_JV_FALLBACK_NAME	"uff_jv0301"
 
-/* The region key the compat loader stores; op 0 and op 2 must use the same one. */
-#define FP_JV_REGION_PATH	"/odm/vendor/firmware/uff_jv"
+/* The loader key: op 0 registers it and op 2 resolves it (stage 3j: a path key does not resolve by name). */
 
 #define FP_SPI_NAME		"uff_spi"
 #define FP_SPI_PATH		"/var/lib/fingerprint/images/uff_spi.img"
@@ -1070,7 +1070,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 
 	/*
 	 * The vendor order (Ace 5 fp_loader.c l.641-700): shut the SPI app down on its started object (op 2, not
-	 * Object release), then load uff_jv as a region keyed by its path and start it from the same loader.
+	 * Object release), then load uff_jv keyed by its app name and start it from the same loader.
 	 */
 	if (fp_unload(qc, spi_app))
 		pr_err("fp-stage3g: uff_spi unload did not complete; continuing\n");
@@ -1090,12 +1090,17 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 	pr_info("fp-stage3g: image %s %zu B sha256=%*phN\n", FP_JV_PATH,
 		len, (int)sizeof(sha), sha);
 
-	ret = fp_load_region(qc, FP_JV_REGION_PATH, img, len, sha, &fp_jv_region);
+	/*
+	 * Stage 3k: the load's input buffer is the app name, not a path. The vendor library's not-preloaded path
+	 * (libQSEEComAPI 0x97d8, w3=0x1101: BI name, OI image object, OO) uses the name and takes the returned OO
+	 * as the handle; stage 3j loaded the same image under the path and op 2 could not resolve it (23).
+	 */
+	ret = fp_load_region(qc, FP_JV_NAME, img, len, sha, &fp_jv_region);
 	kvfree(img);
 	img = NULL;
 	if (ret || fp_jv_region == NULL_QCOMTEE_OBJECT) {
 		pr_err("fp-stage3g: \"%s\" region not loaded (%d); the INIT commands are skipped\n",
-		       FP_JV_REGION_PATH, ret);
+		       FP_JV_NAME, ret);
 		goto out;
 	}
 
