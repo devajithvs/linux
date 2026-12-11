@@ -43,6 +43,10 @@ void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic);
 struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
 					 u32 idx);
 
+/* Fingerprint stage 2 loader (probe.c): debugfs "probe" under "qcomtee". */
+void qcomtee_fp_probe_init(struct qcomtee *qc);
+void qcomtee_fp_probe_exit(void);
+
 struct tee_shm_pool *qcomtee_shm_pool_alloc(void);
 void qcomtee_msg_buffers_free(struct qcomtee_object_invoke_ctx *oic);
 int qcomtee_msg_buffers_alloc(struct qcomtee_object_invoke_ctx *oic,
@@ -162,6 +166,16 @@ int is_qcomtee_memobj_object(struct qcomtee_object *object);
 int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
 				   struct tee_param *param,
 				   struct tee_context *ctx);
+
+/**
+ * qcomtee_memobj_kernel_buf() - Wrap a kernel tee_shm in a memory object.
+ * @object: object returned.
+ * @shm: shared memory; its reference is consumed on success.
+ *
+ * Return: On success return 0 or <0 on failure.
+ */
+int qcomtee_memobj_kernel_buf(struct qcomtee_object **object,
+			      struct tee_shm *shm);
 
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,

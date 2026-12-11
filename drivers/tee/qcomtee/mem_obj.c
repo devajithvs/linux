@@ -119,6 +119,44 @@ int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
 	return 0;
 }
 
+/**
+ * qcomtee_memobj_kernel_buf() - Wrap a kernel &struct tee_shm in a memory object.
+ * @object: object returned.
+ * @shm: shared memory; its reference is consumed on success.
+ *
+ * The kernel-side twin of qcomtee_memobj_param_to_object(), for an in-kernel
+ * client that allocated the memory itself and has no OBJREF parameter to
+ * convert (drivers/tee/qcomtee/probe.c). On success the object owns @shm and
+ * releases it with tee_shm_put() when QTEE releases the object.
+ *
+ * Return: On success return 0 or <0 on failure.
+ */
+int qcomtee_memobj_kernel_buf(struct qcomtee_object **object,
+			      struct tee_shm *shm)
+{
+	struct qcomtee_mem_object *mem_object __free(kfree) =
+		kzalloc_obj(*mem_object);
+	int err;
+
+	if (!mem_object)
+		return -ENOMEM;
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops, "tee-shm-%d",
+				       shm->id);
+	if (err)
+		return err;
+
+	mem_object->paddr = shm->paddr;
+	mem_object->size = shm->size;
+	mem_object->shm = shm;
+
+	*object = &no_free_ptr(mem_object)->object;
+
+	return 0;
+}
+
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,
 				     struct qcomtee_object *object,
