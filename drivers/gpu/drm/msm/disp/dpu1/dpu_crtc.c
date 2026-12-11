@@ -650,6 +650,7 @@ void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 	dpu_crtc_get_crc(crtc);
 
 	drm_crtc_handle_vblank(crtc);
+	_dpu_crtc_complete_flip(crtc);
 	trace_dpu_crtc_vblank_cb(DRMID(crtc));
 }
 
