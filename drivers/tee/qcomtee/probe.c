@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Fingerprint stage 3d loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3d.md).
+ * Fingerprint stage 3e loader for the OnePlus Nord 4 (docs/plans/fingerprint-stage3e.md).
  *
- * One write to debugfs "qcomtee/probe" runs the stage-2 power-up and sensor query, unloads uff_spi, loads uff_jv
- * once through QTEE's compat app loader (UID 122) and asks the three INIT questions of the object op 0 returns:
+ * One write to debugfs "qcomtee/probe" runs the stage-2 power-up and sensor query, sends the stock flow's 408-byte
+ * uff_spi init packet, unloads uff_spi, loads uff_jv once through QTEE's compat app loader (UID 122) and asks the
+ * three INIT questions of the object op 0 returns:
  *
  *   1. Power the sensor the way the shipped node describes it (L14B at 3.008 V, reset on TLMM 55, active low,
  *      the JV0307 timing of stage 2), read uff_spi from /var/lib/fingerprint/images/, load it with
  *      loadFromBuffer (op 1) and send module 0, cmd -1; stage 2's proven path, kept in the same boot.
+ *   1b. Send fp_spi_init.bin (408 B, /var/lib/fingerprint/ro/) to the uff_spi controller as the stock HAL does:
+ *      op 0 sendRequest, request word 0 = 408, the packet as the IO memory object. Stage 3e's one variable.
  *   2. Unload the uff_spi app controller with op 2 (IQSEEComCompat_unload, what QSEECom_shutdown_app() does),
  *      which keeps the sensor runtime state in TZ; Object release would tear it down.
  *   3. Read the 8,749,144 B uff_jv image, copy it into a 16 MiB qcom_tzmem pool area, align the physical base
@@ -65,6 +68,8 @@
 
 #define FP_SPI_NAME		"uff_spi"
 #define FP_SPI_PATH		"/var/lib/fingerprint/images/uff_spi.img"
+#define FP_SPI_INIT_PATH	"/var/lib/fingerprint/ro/fp_spi_init.bin"
+#define FP_SPI_INIT_LEN		0x198	/* module 0, cmd -1, the stock HAL's 408-byte uff_spi packet */
 #define FP_JV_NAME		"uff_jv"
 #define FP_JV_PATH		"/var/lib/fingerprint/images/uff_jv.img"
 /* MAX_INBOUND_BUFFER_SIZE in shm.c: uff_spi rides an input buffer, uff_jv a region. */
@@ -151,13 +156,13 @@ static int fp_read_ta(const char *path, size_t max_size, void **buf, size_t *len
 
 	f = filp_open(path, O_RDONLY, 0);
 	if (IS_ERR(f)) {
-		pr_err("fp-stage3d: open %s failed: %ld\n", path, PTR_ERR(f));
+		pr_err("fp-stage3e: open %s failed: %ld\n", path, PTR_ERR(f));
 		return PTR_ERR(f);
 	}
 
 	size = i_size_read(file_inode(f));
 	if (size <= 0 || size > max_size) {
-		pr_err("fp-stage3d: %s is %lld B, outside 1..%zu\n", path, size,
+		pr_err("fp-stage3e: %s is %lld B, outside 1..%zu\n", path, size,
 		       max_size);
 		ret = -EFBIG;
 		goto out;
@@ -171,7 +176,7 @@ static int fp_read_ta(const char *path, size_t max_size, void **buf, size_t *len
 
 	n = kernel_read(f, *buf, size, &pos);
 	if (n != size) {
-		pr_err("fp-stage3d: read %s: %zd of %lld B\n", path, n, size);
+		pr_err("fp-stage3e: read %s: %zd of %lld B\n", path, n, size);
 		kvfree(*buf);
 		*buf = NULL;
 		ret = n < 0 ? n : -EIO;
@@ -199,13 +204,13 @@ static int fp_sensor_power_on(void)
 
 	ret = regulator_set_voltage(fp_sensor.vdd, FP_L14B_UV, FP_L14B_UV);
 	if (ret) {
-		pr_err("fp-stage3d: L14B %d uV refused: %d\n", FP_L14B_UV, ret);
+		pr_err("fp-stage3e: L14B %d uV refused: %d\n", FP_L14B_UV, ret);
 		return ret;
 	}
 
 	ret = regulator_enable(fp_sensor.vdd);
 	if (ret) {
-		pr_err("fp-stage3d: L14B enable failed: %d\n", ret);
+		pr_err("fp-stage3e: L14B enable failed: %d\n", ret);
 		return ret;
 	}
 
@@ -215,7 +220,7 @@ static int fp_sensor_power_on(void)
 	gpiod_set_value_cansleep(fp_sensor.reset, 0);
 	usleep_range(FP_SETTLE_US, FP_SETTLE_US + 1000);
 
-	pr_info("fp-stage3d: sensor powered: L14B %d uV, reset low %d ms, settle %d ms\n",
+	pr_info("fp-stage3e: sensor powered: L14B %d uV, reset low %d ms, settle %d ms\n",
 		FP_L14B_UV, FP_RESET_LOW_US / 1000, FP_SETTLE_US / 1000);
 
 	return 0;
@@ -229,16 +234,16 @@ fp_open_loader(struct qcomtee_object_invoke_ctx *oic)
 
 	client_env = qcomtee_object_get_client_env(oic);
 	if (client_env == NULL_QCOMTEE_OBJECT) {
-		pr_err("fp-stage3d: no client env object\n");
+		pr_err("fp-stage3e: no client env object\n");
 		return NULL_QCOMTEE_OBJECT;
 	}
-	pr_info("fp-stage3d: client env object=%#lx\n", client_env->info.qtee_id);
+	pr_info("fp-stage3e: client env object=%#lx\n", client_env->info.qtee_id);
 
 	loader = qcomtee_object_get_service(oic, client_env, FP_LOADER_UID);
 	if (loader == NULL_QCOMTEE_OBJECT)
-		pr_err("fp-stage3d: open(%u) returned no object\n", FP_LOADER_UID);
+		pr_err("fp-stage3e: open(%u) returned no object\n", FP_LOADER_UID);
 	else
-		pr_info("fp-stage3d: open(%u) object=%#lx\n", FP_LOADER_UID,
+		pr_info("fp-stage3e: open(%u) object=%#lx\n", FP_LOADER_UID,
 			loader->info.qtee_id);
 
 	qcomtee_object_put(client_env);
@@ -279,12 +284,12 @@ static int fp_load_buffer(struct qcomtee *qc, const char *name, const void *img,
 
 	ret = qcomtee_object_do_invoke(oic, loader, FP_LOAD_FROM_BUFFER_OP, u,
 				       &result);
-	pr_info("fp-stage3d: loadFromBuffer \"%s\" (%zu B) ret=%d result=%d dist=\"%s\"\n",
+	pr_info("fp-stage3e: loadFromBuffer \"%s\" (%zu B) ret=%d result=%d dist=\"%s\"\n",
 		name, len, ret, result, dist);
 
 	if (!ret && !result && u[3].o != NULL_QCOMTEE_OBJECT) {
 		*ctl = u[3].o;
-		pr_info("fp-stage3d: loaded \"%s\" controller=%#lx\n", name,
+		pr_info("fp-stage3e: loaded \"%s\" controller=%#lx\n", name,
 			(*ctl)->info.qtee_id);
 	} else {
 		if (u[3].o != NULL_QCOMTEE_OBJECT)
@@ -323,21 +328,21 @@ static int fp_load_region(struct qcomtee *qc, const char *path, const void *img,
 
 	region_len = ALIGN(img_len, FP_REGION_ALIGN);
 	if (region_len > FP_TZMEM_SIZE) {
-		pr_err("fp-stage3d: image %zu B needs a region above %d MiB\n",
+		pr_err("fp-stage3e: image %zu B needs a region above %d MiB\n",
 		       img_len, FP_TZMEM_SIZE / SZ_1M);
 		return -EFBIG;
 	}
 
 	pool = qcom_tzmem_pool_new(&pool_config);
 	if (IS_ERR(pool)) {
-		pr_err("fp-stage3d: qcom_tzmem_pool_new(%d MiB) failed: %ld; no TZ call\n",
+		pr_err("fp-stage3e: qcom_tzmem_pool_new(%d MiB) failed: %ld; no TZ call\n",
 		       FP_TZMEM_SIZE / SZ_1M, PTR_ERR(pool));
 		return PTR_ERR(pool);
 	}
 
 	base = qcom_tzmem_alloc(pool, FP_TZMEM_SIZE, GFP_KERNEL);
 	if (!base) {
-		pr_err("fp-stage3d: qcom_tzmem_alloc(%d MiB) failed; no TZ call\n",
+		pr_err("fp-stage3e: qcom_tzmem_alloc(%d MiB) failed; no TZ call\n",
 		       FP_TZMEM_SIZE / SZ_1M);
 		qcom_tzmem_pool_free(pool);
 		return -ENOMEM;
@@ -348,23 +353,23 @@ static int fp_load_region(struct qcomtee *qc, const char *path, const void *img,
 	delta = region_paddr - paddr;
 	aligned = base + delta;
 
-	pr_info("fp-stage3d: tzmem base=%px paddr=%#llx alloc=%d MiB delta=%zu region paddr=%#llx len=12 MiB image=%zu B\n",
+	pr_info("fp-stage3e: tzmem base=%px paddr=%#llx alloc=%d MiB delta=%zu region paddr=%#llx len=12 MiB image=%zu B\n",
 		base, (u64)paddr, FP_TZMEM_SIZE / SZ_1M, delta,
 		(u64)region_paddr, img_len);
 
 	if (delta + region_len > FP_TZMEM_SIZE) {
-		pr_err("fp-stage3d: aligned region does not fit the allocation (%zu + %zu > %d)\n",
+		pr_err("fp-stage3e: aligned region does not fit the allocation (%zu + %zu > %d)\n",
 		       delta, region_len, FP_TZMEM_SIZE);
 		ret = -ERANGE;
 		goto out_free;
 	}
 	if ((u64)region_paddr + region_len > (u64)SZ_4G) {
-		pr_err("fp-stage3d: region %#llx+%zu is not below 4 GiB\n",
+		pr_err("fp-stage3e: region %#llx+%zu is not below 4 GiB\n",
 		       (u64)region_paddr, region_len);
 		ret = -ERANGE;
 		goto out_free;
 	}
-	pr_info("fp-stage3d: region %#llx..%#llx, image %zu B sha256=%32phN\n",
+	pr_info("fp-stage3e: region %#llx..%#llx, image %zu B sha256=%32phN\n",
 		(u64)region_paddr, (u64)(region_paddr + region_len - 1),
 		img_len, sha);
 
@@ -372,7 +377,7 @@ static int fp_load_region(struct qcomtee *qc, const char *path, const void *img,
 
 	ret = qcomtee_memobj_kernel_tzmem(&mem, pool, base, aligned, region_len);
 	if (ret) {
-		pr_err("fp-stage3d: memory object init failed: %d\n", ret);
+		pr_err("fp-stage3e: memory object init failed: %d\n", ret);
 		goto out_free;
 	}
 
@@ -405,12 +410,12 @@ static int fp_load_region(struct qcomtee *qc, const char *path, const void *img,
 	/* The invoke takes ownership of the callback object either way. */
 	mem = NULL_QCOMTEE_OBJECT;
 
-	pr_info("fp-stage3d: loadFromRegion \"%s\" (%zu B) ret=%d result=%d\n",
+	pr_info("fp-stage3e: loadFromRegion \"%s\" (%zu B) ret=%d result=%d\n",
 		path, img_len, ret, result);
 
 	if (!ret && !result && u[2].o != NULL_QCOMTEE_OBJECT) {
 		*region = u[2].o;
-		pr_info("fp-stage3d: region \"%s\" object=%#lx\n", path,
+		pr_info("fp-stage3e: region \"%s\" object=%#lx\n", path,
 			(*region)->info.qtee_id);
 	} else {
 		if (u[2].o != NULL_QCOMTEE_OBJECT)
@@ -470,7 +475,7 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 
 	shm = tee_shm_alloc_kernel_buf(qc->ctx, SZ_4K);
 	if (IS_ERR(shm)) {
-		pr_err("fp-stage3d: %s: tee_shm_alloc_kernel_buf: %ld\n", tag,
+		pr_err("fp-stage3e: %s: tee_shm_alloc_kernel_buf: %ld\n", tag,
 		       PTR_ERR(shm));
 		return PTR_ERR(shm);
 	}
@@ -493,9 +498,9 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 		fill(buf, len);
 	fp_wr32(req, len);		/* request header: total */
 
-	pr_info("fp-stage3d: %s request module=%u cmd=%d len=%#x\n", tag,
+	pr_info("fp-stage3e: %s request module=%u cmd=%d len=%#x\n", tag,
 		FP_MODULE_FPCORE, (int)cmd, len);
-	print_hex_dump(KERN_INFO, "fp-stage3d: request ", DUMP_PREFIX_OFFSET,
+	print_hex_dump(KERN_INFO, "fp-stage3e: request ", DUMP_PREFIX_OFFSET,
 		       16, 1, buf, len, false);
 
 	ret = qcomtee_memobj_kernel_buf(&mem, shm);
@@ -514,7 +519,7 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 	}
 
 	if (typeof_qcomtee_object(app) != QCOMTEE_OBJECT_TYPE_TEE) {
-		pr_err("fp-stage3d: %s: the controller is not a QTEE object\n",
+		pr_err("fp-stage3e: %s: the controller is not a QTEE object\n",
 		       tag);
 		qcomtee_object_put(mem);
 		qcomtee_object_put(mem);
@@ -548,19 +553,19 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 
 	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u,
 				       &result);
-	pr_info("fp-stage3d: %s ret=%d result=%d status=%u payload_result=%d\n",
+	pr_info("fp-stage3e: %s ret=%d result=%d status=%u payload_result=%d\n",
 		tag, ret, result, fp_rd32(req_out + FP_QUERY_STATUS),
 		(int)fp_rd32(buf + FP_QUERY_RESULT));
-	pr_info("fp-stage3d: %s reply header %*phN\n", tag,
+	pr_info("fp-stage3e: %s reply header %*phN\n", tag,
 		(int)sizeof(rsp_out), rsp_out);
 
 	if (!ret && !result) {
-		print_hex_dump(KERN_INFO, "fp-stage3d: reply ", DUMP_PREFIX_OFFSET,
+		print_hex_dump(KERN_INFO, "fp-stage3e: reply ", DUMP_PREFIX_OFFSET,
 			       16, 1, buf, len, false);
 		if (reply && reply_len)
 			memcpy(reply, buf, min_t(u32, reply_len, len));
 	} else {
-		pr_err("fp-stage3d: %s did not complete; reply not parsed\n", tag);
+		pr_err("fp-stage3e: %s did not complete; reply not parsed\n", tag);
 	}
 
 	/* Drop our reference; the one handed to the invoke belongs to QTEE. */
@@ -581,7 +586,7 @@ static void fp_log_query_reply(const u8 *buf)
 		if (!isprint(name[i]))
 			name[i] = '.';
 
-	pr_info("fp-stage3d: sensor \"%s\" ta_index=%u sensor_flag=%u\n", name,
+	pr_info("fp-stage3e: sensor \"%s\" ta_index=%u sensor_flag=%u\n", name,
 		fp_rd32(buf + FP_QUERY_TA_INDEX),
 		fp_rd32(buf + FP_QUERY_SENSOR_FLAG));
 }
@@ -600,6 +605,143 @@ static int fp_query(struct qcomtee *qc, struct qcomtee_object *app)
 }
 
 /*
+ * Stage 3e: the stock flow's 408-byte uff_spi init packet, sent to the SPI controller before its unload.
+ * Ace 5 fp_loader.c @ edd6ae7 l.562-608: request word 0 = the blob length, the blob itself as the IO memory object,
+ * op 0 sendRequest, the same argument shape fp_request() uses. The packet and its provenance are in
+ * results/fingerprint/2026-12-11-stage3e/01-offline-recovery.txt.
+ */
+static int fp_send_spi_init(struct qcomtee *qc, struct qcomtee_object *app)
+{
+	struct qcomtee_object_invoke_ctx *oic;
+	struct qcomtee_object *mem = NULL_QCOMTEE_OBJECT;
+	struct tee_shm *shm;
+	struct file *f;
+	u8 req[64] = { 0 }, rsp[64] = { 0 };
+	u8 req_out[64] = { 0 }, rsp_out[64] = { 0 };
+	u32 offsets[4] = { 4, 0, 0, 0 };
+	struct qcomtee_arg u[11] = { 0 };
+	u32 is64 = 1;
+	u8 *buf, sha[32];
+	loff_t pos = 0;
+	ssize_t n;
+	int ret, result = 0, i;
+
+	f = filp_open(FP_SPI_INIT_PATH, O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		pr_err("fp-stage3e: open %s failed: %ld\n", FP_SPI_INIT_PATH,
+		       PTR_ERR(f));
+		return PTR_ERR(f);
+	}
+	if (i_size_read(file_inode(f)) != FP_SPI_INIT_LEN) {
+		pr_err("fp-stage3e: %s is not %d B\n", FP_SPI_INIT_PATH,
+		       FP_SPI_INIT_LEN);
+		fput(f);
+		return -EFBIG;
+	}
+
+	shm = tee_shm_alloc_kernel_buf(qc->ctx, SZ_4K);
+	if (IS_ERR(shm)) {
+		pr_err("fp-stage3e: spi init shm: %ld\n", PTR_ERR(shm));
+		fput(f);
+		return PTR_ERR(shm);
+	}
+	buf = tee_shm_get_va(shm, 0);
+	if (IS_ERR(buf)) {
+		ret = PTR_ERR(buf);
+		fput(f);
+		tee_shm_free(shm);
+		return ret;
+	}
+	memset(buf, 0, SZ_4K);
+	n = kernel_read(f, buf, FP_SPI_INIT_LEN, &pos);
+	fput(f);
+	if (n != FP_SPI_INIT_LEN) {
+		pr_err("fp-stage3e: read %s: %zd of %d B\n", FP_SPI_INIT_PATH, n,
+		       FP_SPI_INIT_LEN);
+		tee_shm_free(shm);
+		return n < 0 ? n : -EIO;
+	}
+
+	ret = fp_sha256(buf, FP_SPI_INIT_LEN, sha);
+	if (ret) {
+		tee_shm_free(shm);
+		return ret;
+	}
+	pr_info("fp-stage3e: spi init %d B sha256=%*phN\n", FP_SPI_INIT_LEN,
+		(int)sizeof(sha), sha);
+	print_hex_dump(KERN_INFO, "fp-stage3e: spi init packet ", DUMP_PREFIX_OFFSET,
+		       16, 1, buf, FP_SPI_INIT_LEN, false);
+
+	fp_wr32(req, FP_SPI_INIT_LEN);	/* sendRequest request word 0 (l.587) */
+
+	ret = qcomtee_memobj_kernel_buf(&mem, shm);
+	if (ret) {
+		tee_shm_free(shm);
+		return ret;
+	}
+	/* Our reference keeps the reply mapped after the invoke hands one to QTEE. */
+	qcomtee_object_get(mem);
+
+	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
+	if (!oic) {
+		qcomtee_object_put(mem);
+		qcomtee_object_put(mem);
+		return -ENOMEM;
+	}
+
+	if (typeof_qcomtee_object(app) != QCOMTEE_OBJECT_TYPE_TEE) {
+		pr_err("fp-stage3e: spi init: the controller is not a QTEE object\n");
+		qcomtee_object_put(mem);
+		qcomtee_object_put(mem);
+		kfree(oic);
+		return -EINVAL;
+	}
+
+	u[0].type = QCOMTEE_ARG_TYPE_IB;
+	u[0].b.addr = req;
+	u[0].b.size = sizeof(req);
+	u[1].type = QCOMTEE_ARG_TYPE_IB;
+	u[1].b.addr = rsp;
+	u[1].b.size = sizeof(rsp);
+	u[2].type = QCOMTEE_ARG_TYPE_IB;
+	u[2].b.addr = offsets;
+	u[2].b.size = sizeof(offsets);
+	u[3].type = QCOMTEE_ARG_TYPE_IB;
+	u[3].b.addr = &is64;
+	u[3].b.size = sizeof(is64);
+	u[4].type = QCOMTEE_ARG_TYPE_OB;
+	u[4].b.addr = req_out;
+	u[4].b.size = sizeof(req_out);
+	u[5].type = QCOMTEE_ARG_TYPE_OB;
+	u[5].b.addr = rsp_out;
+	u[5].b.size = sizeof(rsp_out);
+	for (i = 6; i < 10; i++) {
+		u[i].type = QCOMTEE_ARG_TYPE_IO;
+		u[i].o = NULL_QCOMTEE_OBJECT;
+	}
+	u[6].o = mem;
+
+	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u,
+				       &result);
+	pr_info("fp-stage3e: spi init ret=%d result=%d status=%u payload_result=%d\n",
+		ret, result, fp_rd32(req_out + FP_QUERY_STATUS),
+		(int)fp_rd32(buf + FP_QUERY_RESULT));
+	pr_info("fp-stage3e: spi init reply header %*phN\n",
+		(int)sizeof(rsp_out), rsp_out);
+	if (!ret && !result)
+		print_hex_dump(KERN_INFO, "fp-stage3e: spi init reply ",
+			       DUMP_PREFIX_OFFSET, 16, 1, buf, 0x80, false);
+	else
+		pr_err("fp-stage3e: spi init did not complete; reply not parsed\n");
+
+	/* Drop our reference; the one handed to the invoke belongs to QTEE. */
+	qcomtee_object_put(mem);
+	kfree(oic);
+
+	return ret ? ret : (result ? -EIO : 0);
+}
+
+/*
  * Every inbound request QTEE makes to an object the kernel does not host: log what it is, where it points,
  * and let core.c answer QCOMTEE_MSG_ERROR_UNAVAIL. No file is opened and no byte is read or written.
  */
@@ -611,14 +753,14 @@ void qcomtee_fp_listener_request(struct qcomtee_object_invoke_ctx *oic,
 	const u8 *p;
 	char s[129];
 
-	pr_info("fp-stage3d: listener request cxt=%#x op=%u counts=%#x result=%d\n",
+	pr_info("fp-stage3e: listener request cxt=%#x op=%u counts=%#x result=%d\n",
 		msg->cxt, msg->op, msg->counts, msg->result);
 
 	qcomtee_msg_for_each_input_buffer(i, msg) {
 		off = msg->args[i].b.offset;
 		size = msg->args[i].b.size;
 		if (off >= oic->out_msg.size) {
-			pr_info("fp-stage3d: listener ib[%u] off=%#x size=%u outside the message\n",
+			pr_info("fp-stage3e: listener ib[%u] off=%#x size=%u outside the message\n",
 				i, off, size);
 			continue;
 		}
@@ -627,13 +769,13 @@ void qcomtee_fp_listener_request(struct qcomtee_object_invoke_ctx *oic,
 		for (j = 0; j + 1 < sizeof(s) && j < size && p[j]; j++)
 			s[j] = isprint(p[j]) ? p[j] : '.';
 		s[j] = '\0';
-		pr_info("fp-stage3d: listener ib[%u] off=%#x size=%u str=\"%s\"\n",
+		pr_info("fp-stage3e: listener ib[%u] off=%#x size=%u str=\"%s\"\n",
 			i, off, size, s);
-		print_hex_dump(KERN_INFO, "fp-stage3d: listener ib ", DUMP_PREFIX_OFFSET,
+		print_hex_dump(KERN_INFO, "fp-stage3e: listener ib ", DUMP_PREFIX_OFFSET,
 			       16, 1, p, min_t(u32, size, 128), false);
 	}
 
-	pr_info("fp-stage3d: listener request refused: no service registered, nothing read or written\n");
+	pr_info("fp-stage3e: listener request refused: no service registered, nothing read or written\n");
 }
 
 /*
@@ -656,7 +798,7 @@ static int fp_unload(struct qcomtee *qc, struct qcomtee_object *ctl)
 		return -ENOMEM;
 
 	ret = qcomtee_object_do_invoke(oic, ctl, FP_UNLOAD_OP, u, &result);
-	pr_info("fp-stage3d: unload controller=%#lx ret=%d result=%d\n",
+	pr_info("fp-stage3e: unload controller=%#lx ret=%d result=%d\n",
 		ctl->info.qtee_id, ret, result);
 	kfree(oic);
 
@@ -678,7 +820,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 	mutex_lock(&fp_probe_lock);
 
 	if (fp_attempted) {
-		pr_info("fp-stage3d: refused: the boot's one load was already attempted\n");
+		pr_info("fp-stage3e: refused: the boot's one load was already attempted\n");
 		mutex_unlock(&fp_probe_lock);
 		return -EBUSY;
 	}
@@ -686,29 +828,36 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 
 	ret = fp_sensor_power_on();
 	if (ret) {
-		pr_err("fp-stage3d: sensor not powered; no TZ call made\n");
+		pr_err("fp-stage3e: sensor not powered; no TZ call made\n");
 		goto out;
 	}
 
 	/* Stage 2's proven pair: uff_spi through loadFromBuffer, then the sensor query. */
 	ret = fp_read_ta(FP_SPI_PATH, FP_SPI_MAX_SIZE, &img, &len, sha);
 	if (ret) {
-		pr_err("fp-stage3d: no uff_spi image; no TZ call made\n");
+		pr_err("fp-stage3e: no uff_spi image; no TZ call made\n");
 		goto out;
 	}
-	pr_info("fp-stage3d: image %s %zu B sha256=%*phN\n", FP_SPI_PATH, len,
+	pr_info("fp-stage3e: image %s %zu B sha256=%*phN\n", FP_SPI_PATH, len,
 		(int)sizeof(sha), sha);
 
 	ret = fp_load_buffer(qc, FP_SPI_NAME, img, len, &fp_spi_app);
 	kvfree(img);
 	img = NULL;
 	if (ret || fp_spi_app == NULL_QCOMTEE_OBJECT) {
-		pr_err("fp-stage3d: \"%s\" not loaded (%d); uff_jv is skipped\n",
+		pr_err("fp-stage3e: \"%s\" not loaded (%d); uff_jv is skipped\n",
 		       FP_SPI_NAME, ret);
 		goto out;
 	}
 	if (fp_query(qc, fp_spi_app))
-		pr_err("fp-stage3d: uff_spi query did not complete\n");
+		pr_err("fp-stage3e: uff_spi query did not complete\n");
+
+	/*
+	 * Stage 3e's one variable: the stock flow sends its 408-byte init packet to uff_spi before the unload
+	 * (Ace 5 FINDINGS.md l.496-502). Log the result and continue either way; the 3d sequence is unchanged.
+	 */
+	if (fp_send_spi_init(qc, fp_spi_app))
+		pr_err("fp-stage3e: uff_spi init packet did not complete; unloading anyway\n");
 
 	/*
 	 * The vendor order (Ace 5 fp_loader.c l.641-700): unload the SPI app
@@ -716,24 +865,24 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 	 * keyed by its path and start it from that same region.
 	 */
 	if (fp_unload(qc, fp_spi_app))
-		pr_err("fp-stage3d: uff_spi unload did not complete; continuing\n");
+		pr_err("fp-stage3e: uff_spi unload did not complete; continuing\n");
 	qcomtee_object_put(fp_spi_app);
 	fp_spi_app = NULL_QCOMTEE_OBJECT;
 	msleep(500);
 
 	ret = fp_read_ta(FP_JV_PATH, FP_JV_MAX_SIZE, &img, &len, sha);
 	if (ret) {
-		pr_err("fp-stage3d: no uff_jv image; no uff_jv load attempted\n");
+		pr_err("fp-stage3e: no uff_jv image; no uff_jv load attempted\n");
 		goto out;
 	}
-	pr_info("fp-stage3d: image %s %zu B sha256=%*phN\n", FP_JV_PATH,
+	pr_info("fp-stage3e: image %s %zu B sha256=%*phN\n", FP_JV_PATH,
 		len, (int)sizeof(sha), sha);
 
 	ret = fp_load_region(qc, FP_JV_REGION_PATH, img, len, sha, &fp_jv_region);
 	kvfree(img);
 	img = NULL;
 	if (ret || fp_jv_region == NULL_QCOMTEE_OBJECT) {
-		pr_err("fp-stage3d: \"%s\" region not loaded (%d); the INIT commands are skipped\n",
+		pr_err("fp-stage3e: \"%s\" region not loaded (%d); the INIT commands are skipped\n",
 		       FP_JV_REGION_PATH, ret);
 		goto out;
 	}
@@ -747,7 +896,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 			 FP_CMD_INIT_TA_CONFIG, FP_CMD_INIT_TA_CONFIG_LEN,
 			 fp_fill_ta_config, NULL, 0);
 	if (ret) {
-		pr_err("fp-stage3d: the op0 object refused 2100 (%d); the start op is the remaining variable\n",
+		pr_err("fp-stage3e: the op0 object refused 2100 (%d); the start op is the remaining variable\n",
 		       ret);
 		goto out;
 	}
@@ -761,7 +910,7 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 		ret = fp_request(qc, fp_jv_region, "INIT(2000)", FP_CMD_INIT,
 				 FP_CMD_INIT_LEN, NULL, reply, sizeof(reply));
 		if (!ret)
-			pr_info("fp-stage3d: INIT(2000) cali_state=%u\n",
+			pr_info("fp-stage3e: INIT(2000) cali_state=%u\n",
 				fp_rd32(reply + FP_CMD_CALI_STATE));
 	}
 
@@ -842,7 +991,7 @@ void qcomtee_fp_probe_init(struct qcomtee *qc)
 	if (!fp_sensor_driver_registered) {
 		ret = platform_driver_register(&fp_sensor_driver);
 		if (ret)
-			pr_err("fp-stage3d: sensor driver registration failed: %d\n",
+			pr_err("fp-stage3e: sensor driver registration failed: %d\n",
 			       ret);
 		else
 			fp_sensor_driver_registered = true;
@@ -850,20 +999,20 @@ void qcomtee_fp_probe_init(struct qcomtee *qc)
 
 	fp_probe_dir = debugfs_create_dir("qcomtee", NULL);
 	if (IS_ERR(fp_probe_dir)) {
-		pr_err("fp-stage3d: debugfs dir create failed: %ld\n",
+		pr_err("fp-stage3e: debugfs dir create failed: %ld\n",
 		       PTR_ERR(fp_probe_dir));
 		fp_probe_dir = NULL;
 		return;
 	}
 	if (!fp_probe_dir) {
-		pr_err("fp-stage3d: debugfs is unavailable\n");
+		pr_err("fp-stage3e: debugfs is unavailable\n");
 		return;
 	}
 
 	probe = debugfs_create_file("probe", 0200, fp_probe_dir, qc,
 				    &fp_probe_fops);
 	if (IS_ERR(probe)) {
-		pr_err("fp-stage3d: debugfs file create failed: %ld\n",
+		pr_err("fp-stage3e: debugfs file create failed: %ld\n",
 		       PTR_ERR(probe));
 		debugfs_remove_recursive(fp_probe_dir);
 		fp_probe_dir = NULL;
