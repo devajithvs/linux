@@ -108,6 +108,27 @@
 #define FP_CMD_GET_TA_CONFIG_KEY	0x30
 #define FP_CMD_GET_TA_CONFIG_SIZE	0x238
 
+/*
+ * The stock HAL's session sends (F0777: 17-stock-sequence.txt). Every send after the first GET_TA_CONFIG carries
+ * the HAL's 61,440-byte extra (0xf000, the string at HAL 0x71ac0); the command itself is 256 B set-active-group plus
+ * the setup commands below, then the enrol loop, which this replay stops before.
+ */
+#define FP_EXTRA_LEN		61440
+#define FP_CMD_SET_ACTIVE_GROUP		2002
+#define FP_CMD_SET_ACTIVE_GROUP_LEN	0x100
+#define FP_CMD_GET_DCSINFO		2022
+#define FP_CMD_GET_DCSINFO_LEN		0x238
+#define FP_CMD_GET_AUTH_ID		2011
+#define FP_CMD_GET_AUTH_ID_LEN		0x80
+#define FP_CMD_ENUMERATE		2018
+#define FP_CMD_ENUMERATE_LEN		0x98
+#define FP_CMD_PRE_ENROLL		2005
+#define FP_CMD_PRE_ENROLL_LEN		0x80
+#define FP_CMD_ENROLL			2006
+#define FP_CMD_ENROLL_LEN		0xc8
+/* The stock capture's path; its user id 0 is the only group value the log names (the packet field is not dumped). */
+#define FP_ACTIVE_GROUP_PATH		"/data/vendor_de/0/fpdata"
+
 /* The module-0 query's name; the stock HAL copies it to +0x1ec and sends it at 2100 +0x70. */
 static char fp_sensor_name[32] = "jiiov";
 
@@ -641,7 +662,7 @@ static void fp_fill_ta_config_key(u8 *buf, u32 len, const void *arg)
  * reply are logged; @reply may copy out the payload.
  */
 static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
-		      const char *tag, u32 cmd, u32 len, bool dump,
+		      const char *tag, u32 cmd, u32 len, u32 extra, bool dump,
 		      void (*fill)(u8 *buf, u32 len, const void *arg),
 		      const void *fill_arg, u8 *reply, u32 reply_len)
 {
@@ -654,13 +675,21 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 	u32 offsets[4] = { 4, 0, 0, 0 };
 	struct qcomtee_arg u[11] = { 0 };
 	u32 is64 = 1;
+	u32 total = len + extra;
+	size_t buf_len = max_t(u32, ALIGN(total, SZ_4K), SZ_4K);
 	u8 *buf;
 	int ret, result = 0, i;
 
-	shm = tee_shm_alloc_kernel_buf(qc->ctx, SZ_4K);
+	if (extra && extra != FP_EXTRA_LEN) {
+		pr_err("fp-stage3g: %s: extra %u is not the stock 61,440\n", tag,
+		       extra);
+		return -EINVAL;
+	}
+
+	shm = tee_shm_alloc_kernel_buf(qc->ctx, buf_len);
 	if (IS_ERR(shm)) {
-		pr_err("fp-stage3g: %s: tee_shm_alloc_kernel_buf: %ld\n", tag,
-		       PTR_ERR(shm));
+		pr_err("fp-stage3g: %s: tee_shm_alloc_kernel_buf(%zu): %ld\n", tag,
+		       buf_len, PTR_ERR(shm));
 		return PTR_ERR(shm);
 	}
 
@@ -669,7 +698,7 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 		tee_shm_free(shm);
 		return PTR_ERR(buf);
 	}
-	memset(buf, 0, SZ_4K);
+	memset(buf, 0, buf_len);
 	fp_wr32(buf + 0x0, FP_MODULE_FPCORE);
 	fp_wr32(buf + 0x4, cmd);
 	ktime_get_real_ts64(&ts);
@@ -677,14 +706,14 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 				  ts.tv_nsec / 1000),
 		      (__le64 *)(buf + 0x10));
 	fp_wr32(buf + 0x18, len);	/* command length */
-	fp_wr32(buf + 0x1c, 0);		/* no extra TA log area */
+	fp_wr32(buf + 0x1c, extra);	/* stock HAL: 61,440 for every session send */
 	if (fill)
 		fill(buf, len, fill_arg);
-	fp_wr32(req, len);		/* request header: total */
+	fp_wr32(req, total);		/* request header: buffer_len */
 
 	if (dump) {
-		pr_info("fp-stage3g: %s request module=%u cmd=%d len=%#x\n", tag,
-			FP_MODULE_FPCORE, (int)cmd, len);
+		pr_info("fp-stage3g: %s request module=%u cmd=%d len=%#x extra=%#x\n",
+			tag, FP_MODULE_FPCORE, (int)cmd, len, extra);
 		print_hex_dump(KERN_INFO, "fp-stage3g: request ", DUMP_PREFIX_OFFSET,
 			       16, 1, buf, len, false);
 	}
@@ -767,6 +796,75 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
  * name (HAL 0x4953c-0x49558 -> +0x1ec -> +0x70). Parse the fields the stage-2 query used to fill; keep the
  * stage-2 name when this reply carries none, so the removed extra call is the boot's only variable.
  */
+/*
+ * M2's set-active-group: group at +0x30 (unlogged in the capture, so 0, the user id in the stock path) and the
+ * path at +0x34 (the capture's /data/vendor_de/0/fpdata). The TA reads/writes global_finger.db through the file
+ * service; whether it is served is this boot's M2 answer.
+ */
+static void fp_fill_active_group(u8 *buf, u32 len, const void *arg)
+{
+	if (len <= 0x34)
+		return;
+
+	fp_wr32(buf + 0x30, 0);
+	strscpy(buf + 0x34, FP_ACTIVE_GROUP_PATH, min_t(u32, len - 0x34, 127));
+}
+
+/*
+ * M2/M3: the stock session after the 62 GET_TA_CONFIG sends, in capture order, each with the 61,440-byte extra.
+ * The TA runs its own INIT inside 2002/2022; the HAL never sends 2000 (F0777), so neither does this. Payloads the
+ * capture does not hold are zero and logged as such; the answer, not a guessed field, is the result. Stops before
+ * 2007 (enrol-down), which needs a finger on the sensor (M4).
+ */
+static int fp_replay_session(struct qcomtee *qc, struct qcomtee_object *app)
+{
+	static const struct {
+		u32 cmd, len;
+		bool dump;
+		const char *tag;
+	} seq[] = {
+		{ FP_CMD_SET_ACTIVE_GROUP, FP_CMD_SET_ACTIVE_GROUP_LEN, true,
+		  "SET_ACTIVE_GROUP(2002) path " FP_ACTIVE_GROUP_PATH },
+		{ FP_CMD_GET_DCSINFO, FP_CMD_GET_DCSINFO_LEN, false,
+		  "GET_DCSINFO(2022) zero payload" },
+		{ FP_CMD_GET_AUTH_ID, FP_CMD_GET_AUTH_ID_LEN, false,
+		  "GET_AUTH_ID(2011) zero payload" },
+		{ FP_CMD_ENUMERATE, FP_CMD_ENUMERATE_LEN, true,
+		  "ENUMERATE(2018) zero payload" },
+		{ FP_CMD_PRE_ENROLL, FP_CMD_PRE_ENROLL_LEN, false,
+		  "PRE_ENROLL(2005) zero challenge" },
+		{ FP_CMD_ENROLL, FP_CMD_ENROLL_LEN, true,
+		  "ENROLL(2006) zero token" },
+	};
+	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
+	int i, ret, status;
+	u32 nonzero = 0;
+
+	pr_info("fp-stage3g: replaying the stock session after the 62 config sends (extra %u)\n",
+		FP_EXTRA_LEN);
+
+	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, seq[i].tag, seq[i].cmd, seq[i].len,
+				 FP_EXTRA_LEN, seq[i].dump,
+				 seq[i].cmd == FP_CMD_SET_ACTIVE_GROUP ?
+					 fp_fill_active_group : NULL,
+				 NULL, reply, sizeof(reply));
+		status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		if (ret || status)
+			nonzero++;
+		pr_info("fp-stage3g: session %s -> %s\n", seq[i].tag,
+			ret ? "not completed" : (status ? "non-zero" : "zero"));
+	}
+	pr_info("fp-stage3g: session summary: %u of %zu sends non-zero\n", nonzero,
+		ARRAY_SIZE(seq));
+	if (seq[3].cmd == FP_CMD_ENUMERATE)
+		pr_info("fp-stage3g: ENUMERATE reply count=%u id0=%u\n",
+			fp_rd32(reply + 0x80), fp_rd32(reply + 0x84));
+
+	return nonzero ? -EIO : 0;
+}
+
 static void fp_log_spi_init_reply(const u8 *buf)
 {
 	char name[33];
@@ -1128,41 +1226,52 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 	 * 62-key replay and INIT follow.
 	 */
 	ret = fp_request(qc, jv_app, "INIT_TA_CONFIG(2100)",
-			 FP_CMD_INIT_TA_CONFIG, FP_CMD_INIT_TA_CONFIG_LEN, true,
-			 fp_fill_ta_config, NULL, NULL, 0);
+			 FP_CMD_INIT_TA_CONFIG, FP_CMD_INIT_TA_CONFIG_LEN, 0,
+			 true, fp_fill_ta_config, NULL, NULL, 0);
 	if (ret) {
-		pr_err("fp-stage3g: the uff_jv handle refused 2100 (%d); the 62 keys and INIT are skipped\n",
+		pr_err("fp-stage3g: the uff_jv handle refused 2100 (%d); the 62 keys and session are skipped\n",
 		       ret);
 		goto out;
 	}
 
 	/*
-	 * Stage 3g: replay the stock HAL's 62 GET_TA_CONFIG requests in capture order, each with its own expected
-	 * value size, then INIT once. The stock HAL continues after a failed key, so this does too; every
-	 * ret/result/status is logged by fp_request().
+	 * M1: the stock HAL's 62 GET_TA_CONFIG requests in capture order, the first (0x31) with no extra and the
+	 * other 61 with the 61,440-byte extra. The question is whether the 13 keys that answered 257 without the
+	 * extra now answer 0. Every key's payload result is logged, and the 62-key summary at the end.
 	 */
-	for (i = 0; i < ARRAY_SIZE(fp_ta_config_keys); i++) {
-		const struct fp_ta_config_key *key = &fp_ta_config_keys[i];
-		char tag[48];
-
-		snprintf(tag, sizeof(tag), "GET_TA_CONFIG(2101) key %#x size %u",
-			 key->key, key->size);
-		if (fp_request(qc, jv_app, tag, FP_CMD_GET_TA_CONFIG,
-			       FP_CMD_GET_TA_CONFIG_LEN, false,
-			       fp_fill_ta_config_key, key, NULL, 0))
-			pr_err("fp-stage3g: %s did not complete; continuing\n", tag);
-	}
-
 	{
-		u8 reply[FP_CMD_INIT_LEN] = { 0 };
+		u8 reply[FP_CMD_GET_TA_CONFIG_LEN] = { 0 };
+		unsigned int nz = 0;
+		int status;
 
-		ret = fp_request(qc, jv_app, "INIT(2000)", FP_CMD_INIT,
-				 FP_CMD_INIT_LEN, true, NULL, NULL, reply,
-				 sizeof(reply));
-		if (!ret)
-			pr_info("fp-stage3g: INIT(2000) cali_state=%u\n",
-				fp_rd32(reply + FP_CMD_CALI_STATE));
+		for (i = 0; i < ARRAY_SIZE(fp_ta_config_keys); i++) {
+			const struct fp_ta_config_key *key = &fp_ta_config_keys[i];
+			u32 extra = i ? FP_EXTRA_LEN : 0;
+			char tag[48];
+
+			snprintf(tag, sizeof(tag),
+				 "GET_TA_CONFIG(2101) key %#x size %u extra %u",
+				 key->key, key->size, extra);
+			memset(reply, 0, sizeof(reply));
+			ret = fp_request(qc, jv_app, tag, FP_CMD_GET_TA_CONFIG,
+					 FP_CMD_GET_TA_CONFIG_LEN, extra, false,
+					 fp_fill_ta_config_key, key, reply,
+					 sizeof(reply));
+			status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+			if (status)
+				nz++;
+			if (status)
+				pr_info("fp-stage3g: M1 key %#x -> %d\n", key->key,
+					status);
+		}
+		pr_info("fp-stage3g: M1 summary: %u of 62 GET_TA_CONFIG payload results non-zero\n",
+			nz);
 	}
+
+	/* M2/M3: the stock session, every send with the 61,440-byte extra; stop before 2007 (M4). */
+	ret = fp_replay_session(qc, jv_app);
+	if (ret)
+		pr_err("fp-stage3g: the session had a non-zero answer; the log names it\n");
 
 out:
 	if (jv_started != NULL_QCOMTEE_OBJECT)
