@@ -39,8 +39,8 @@
 #include <crypto/hash.h>
 #include <linux/byteorder/generic.h>
 #include <linux/ctype.h>
-#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/kobject.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
@@ -189,7 +189,8 @@ struct fp_sensor {
 static struct fp_sensor fp_sensor;
 static bool fp_sensor_driver_registered;
 
-static struct dentry *fp_probe_dir;
+static struct kobject *fp_probe_kobj;
+static struct qcomtee *fp_probe_qc;
 static DEFINE_MUTEX(fp_probe_lock);
 /* The boot's single load attempt and the controllers it returned. */
 static bool fp_attempted;
@@ -1087,10 +1088,8 @@ static int fp_unload(struct qcomtee *qc, struct qcomtee_object *ctl)
 	return ret ? ret : (result ? -EIO : 0);
 }
 
-static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
-			      size_t count, loff_t *ppos)
+static int fp_do_sequence(struct qcomtee *qc)
 {
-	struct qcomtee *qc = file->private_data;
 	void *img = NULL;
 	size_t len = 0;
 	struct qcomtee_object *spi_started = NULL_QCOMTEE_OBJECT;
@@ -1099,9 +1098,6 @@ static ssize_t fp_probe_write(struct file *file, const char __user *ubuf,
 	struct qcomtee_object *jv_app;
 	u8 sha[32];
 	int ret, i;
-
-	if (!count)
-		return -EINVAL;
 
 	mutex_lock(&fp_probe_lock);
 
@@ -1281,15 +1277,27 @@ out:
 	kvfree(img);
 	mutex_unlock(&fp_probe_lock);
 
-	return ret ? ret : count;
+	return ret;
 }
 
-static const struct file_operations fp_probe_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = fp_probe_write,
-	.llseek = noop_llseek,
-};
+/*
+ * A sysfs trigger, not debugfs: this kernel's debugfs is mounted by systemd after the driver probes, and entries
+ * created before that mount stay in the driver's private pinned mount (F0777 replay boot 1: /sys/kernel/debug empty
+ * while debugfs reported pre-mount entries). /sys/kernel/fp_probe/probe is visible from userspace at any time.
+ */
+static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	int ret;
+
+	if (!count || !fp_probe_qc)
+		return -EINVAL;
+
+	ret = fp_do_sequence(fp_probe_qc);
+	return ret < 0 ? ret : count;
+}
+
+static struct kobj_attribute fp_probe_attr = __ATTR(probe, 0200, NULL, fp_probe_store);
 
 static int fp_sensor_probe(struct platform_device *pdev)
 {
@@ -1348,7 +1356,6 @@ static struct platform_driver fp_sensor_driver = {
 
 void qcomtee_fp_probe_init(struct qcomtee *qc)
 {
-	struct dentry *probe;
 	int ret;
 
 	if (!fp_sensor_driver_registered) {
@@ -1360,25 +1367,16 @@ void qcomtee_fp_probe_init(struct qcomtee *qc)
 			fp_sensor_driver_registered = true;
 	}
 
-	fp_probe_dir = debugfs_create_dir("qcomtee", NULL);
-	if (IS_ERR(fp_probe_dir)) {
-		pr_err("fp-stage3g: debugfs dir create failed: %ld\n",
-		       PTR_ERR(fp_probe_dir));
-		fp_probe_dir = NULL;
+	fp_probe_qc = qc;
+	fp_probe_kobj = kobject_create_and_add("fp_probe", kernel_kobj);
+	if (!fp_probe_kobj) {
+		pr_err("fp-stage3g: sysfs kobject create failed\n");
 		return;
 	}
-	if (!fp_probe_dir) {
-		pr_err("fp-stage3g: debugfs is unavailable\n");
-		return;
-	}
-
-	probe = debugfs_create_file("probe", 0200, fp_probe_dir, qc,
-				    &fp_probe_fops);
-	if (IS_ERR(probe)) {
-		pr_err("fp-stage3g: debugfs file create failed: %ld\n",
-		       PTR_ERR(probe));
-		debugfs_remove_recursive(fp_probe_dir);
-		fp_probe_dir = NULL;
+	if (sysfs_create_file(fp_probe_kobj, &fp_probe_attr.attr)) {
+		pr_err("fp-stage3g: sysfs file create failed\n");
+		kobject_put(fp_probe_kobj);
+		fp_probe_kobj = NULL;
 	}
 }
 
@@ -1388,8 +1386,10 @@ void qcomtee_fp_probe_exit(void)
 	fp_spi_app = NULL_QCOMTEE_OBJECT;
 	qcomtee_object_put(fp_jv_region);
 	fp_jv_region = NULL_QCOMTEE_OBJECT;
-	debugfs_remove_recursive(fp_probe_dir);
-	fp_probe_dir = NULL;
+	if (fp_probe_kobj) {
+		kobject_put(fp_probe_kobj);
+		fp_probe_kobj = NULL;
+	}
 	if (fp_sensor_driver_registered) {
 		platform_driver_unregister(&fp_sensor_driver);
 		fp_sensor_driver_registered = false;
