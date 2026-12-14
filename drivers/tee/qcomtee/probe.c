@@ -81,6 +81,8 @@
 #define FP_SPI_PATH		"/var/lib/fingerprint/images/uff_spi.img"
 #define FP_SPI_INIT_PATH	"/var/lib/fingerprint/ro/fp_spi_init.bin"
 #define FP_SPI_INIT_LEN		0x198	/* module 0, cmd -1, the stock HAL's 408-byte uff_spi packet */
+/* H16: the same packet on the uff_jv handle sits behind a 40-byte request header, 0x28 + 0x198 = INIT's 0x1c0. */
+#define FP_INIT_PKT_OFF		0x28
 #define FP_JV_NAME		"uff_jv"
 #define FP_JV_PATH		"/var/lib/fingerprint/images/uff_jv.img"
 /* MAX_INBOUND_BUFFER_SIZE in shm.c: uff_spi rides an input buffer, uff_jv a region. */
@@ -2034,6 +2036,88 @@ static void fp_log_spi_init_reply(const u8 *buf)
 }
 
 /*
+ * H16: read the stock module-0 408-byte packet once for the uff_jv handle. The SPI path reads its own copy into
+ * the shm it sends, so this leaves that path unchanged.
+ */
+static int fp_read_init_pkt(u8 **pkt)
+{
+	struct file *f;
+	loff_t pos = 0;
+	ssize_t n;
+	u8 *buf;
+
+	*pkt = NULL;
+	f = filp_open(FP_SPI_INIT_PATH, O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		pr_err("fp-stage3g: open %s failed: %ld\n", FP_SPI_INIT_PATH,
+		       PTR_ERR(f));
+		return PTR_ERR(f);
+	}
+	if (i_size_read(file_inode(f)) != FP_SPI_INIT_LEN) {
+		pr_err("fp-stage3g: %s is not %d B\n", FP_SPI_INIT_PATH,
+		       FP_SPI_INIT_LEN);
+		fput(f);
+		return -EFBIG;
+	}
+	buf = kmalloc(FP_SPI_INIT_LEN, GFP_KERNEL);
+	if (!buf) {
+		fput(f);
+		return -ENOMEM;
+	}
+	n = kernel_read(f, buf, FP_SPI_INIT_LEN, &pos);
+	fput(f);
+	if (n != FP_SPI_INIT_LEN) {
+		pr_err("fp-stage3g: read %s: %zd of %d B\n", FP_SPI_INIT_PATH, n,
+		       FP_SPI_INIT_LEN);
+		kfree(buf);
+		return n < 0 ? n : -EIO;
+	}
+	*pkt = buf;
+
+	return 0;
+}
+
+/*
+ * H16 (F0795): send the stock module-0 408-byte packet to the started uff_jv handle before 2100. The TA's
+ * ta_do_fp_init handler (0xbc7c) is the only caller of fp_init (0xbcd4) and runs only when the command length is
+ * 0x1c0 (0xbca4: cmp w21,#0x1c0): the 40-byte request header plus the 408-byte packet is exactly 0x1c0. The
+ * 61,440-byte extra carries the ta_do_fp_init/fp_init log lines; stock sends none.
+ */
+struct fp_init_pkt {
+	const u8 *data;
+	u32 len;
+};
+
+static void fp_fill_jv_init(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_init_pkt *p = arg;
+	u32 n;
+
+	if (len <= FP_INIT_PKT_OFF)
+		return;
+	n = min_t(u32, p->len, len - FP_INIT_PKT_OFF);
+	memcpy(buf + FP_INIT_PKT_OFF, p->data, n);
+}
+
+static int fp_send_jv_init(struct qcomtee *qc, struct qcomtee_object *app,
+			   const u8 *pkt)
+{
+	struct fp_init_pkt p = { .data = pkt, .len = FP_SPI_INIT_LEN };
+	u8 reply[FP_CMD_INIT_LEN] = { 0 };
+	int ret, status;
+
+	ret = fp_request(qc, app, "INIT(2000) module-0 packet", FP_CMD_INIT,
+			 FP_CMD_INIT_LEN, FP_EXTRA_LEN, true, fp_fill_jv_init,
+			 &p, reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: INIT(2000) to the uff_jv handle -> %s (ret=%d status=%d)\n",
+		ret ? "not completed" : (status ? "non-zero" : "zero"), ret,
+		status);
+
+	return ret;
+}
+
+/*
  * Stage 3e: the stock flow's 408-byte uff_spi init packet, sent to the SPI controller before its unload.
  * Ace 5 fp_loader.c @ edd6ae7 l.562-608: request word 0 = the blob length, the blob itself as the IO memory object,
  * op 0 sendRequest, the same argument shape fp_request() uses. The packet and its provenance are in
@@ -2239,6 +2323,7 @@ static int fp_unload(struct qcomtee *qc, struct qcomtee_object *ctl)
 static int fp_do_sequence(struct qcomtee *qc, int mode)
 {
 	void *img = NULL;
+	u8 *init_pkt = NULL;
 	size_t len = 0;
 	struct qcomtee_object *spi_started = NULL_QCOMTEE_OBJECT;
 	struct qcomtee_object *spi_app;
@@ -2369,6 +2454,20 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		jv_app->info.qtee_id);
 
 	/*
+	 * H16: the stock HAL's 408-byte module-0 packet, sent to the uff_jv handle as well as uff_spi and before
+	 * 2100, carrying the 61,440-byte extra so the 2000 handler's ta_do_fp_init/fp_init lines are captured.
+	 * Continue either way: what the TA answers is the measurement, not this send's return.
+	 */
+	if (!fp_read_init_pkt(&init_pkt)) {
+		if (fp_send_jv_init(qc, jv_app, init_pkt))
+			pr_err("fp-stage3g: the uff_jv handle did not take INIT(2000); 2100 follows without it\n");
+		kfree(init_pkt);
+		init_pkt = NULL;
+	} else {
+		pr_err("fp-stage3g: no init packet for the uff_jv handle; 2100 follows without it\n");
+	}
+
+	/*
 	 * Stage 3d: send 2100 to the started object (or the logged fallback); only if it answers 0 do the
 	 * 62-key replay and INIT follow. H15: 2100 carries the 61,440-byte extra so the TA log lines fp_init
 	 * writes here (sensor init, calibration) are captured; stock sends none, so the payload is unchanged.
@@ -2475,6 +2574,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	}
 
 out:
+	kfree(init_pkt);
 	if (jv_started != NULL_QCOMTEE_OBJECT)
 		qcomtee_object_put(jv_started);
 	if (spi_started != NULL_QCOMTEE_OBJECT)
