@@ -455,7 +455,8 @@ err_close:
 			 ARRAY_SIZE(voice_rx_sg));
 	vg->open = false;
 err_unmap:
-	q6apm_unmap_memory_fixed_region(dev, graph_id);
+	dev_info(dev, "voice: unmap status %d\n",
+		 q6apm_unmap_memory_fixed_region(dev, graph_id));
 err_free:
 	dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
 	vg->buf = NULL;
@@ -468,7 +469,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 	struct device *dev = component->dev;
 	struct q6apm *apm = dev_get_drvdata(dev->parent);
 	size_t off;
-	int i;
+	int i, ret;
 
 	if (vg->open) {
 		q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_STOP, voice_rx_sg,
@@ -486,7 +487,8 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 	}
 
 	if (vg->buf) {
-		q6apm_unmap_memory_fixed_region(dev, graph_id);
+		ret = q6apm_unmap_memory_fixed_region(dev, graph_id);
+		dev_info(dev, "voice: unmap status %d\n", ret);
 		dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
 		vg->buf = NULL;
 	}
