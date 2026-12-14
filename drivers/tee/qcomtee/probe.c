@@ -703,6 +703,48 @@ static void fp_fill_ta_config_key(u8 *buf, u32 len, const void *arg)
 }
 
 /*
+ * The TA's own log lines land in the request's extra region at level != 0 (uff_jv tee_log, 0x62a4: the sink at
+ * 0x6398 writes vsnprintf output at buf[used_len], followed by '\n' and a NUL; the global level is 1 at
+ * 0x2fc098, the other object at 0x2fc100 is 2). The region is newline-separated and NUL-terminated, and its
+ * capacity is the request's extra length. Print those lines after the invoke so a reply the TA never wrote
+ * still names the last function it entered.
+ */
+static void fp_dump_ta_log(const char *tag, const u8 *p, u32 len)
+{
+	u32 off = 0, lines = 0;
+	bool text = false;
+
+	while (off < len && p[off]) {
+		u32 start = off, n, j, k;
+		char line[256];
+
+		while (off < len && p[off] != '\n' && p[off])
+			off++;
+		n = off - start;
+		if (n) {
+			k = min_t(u32, n, sizeof(line) - 1);
+			for (j = 0; j < k; j++)
+				line[j] = (p[start + j] >= 0x20 && p[start + j] < 0x7f) ?
+					  p[start + j] : '.';
+			line[k] = '\0';
+			pr_info("fp-stage3g: %s ta-log[%u] %s\n", tag, lines, line);
+			lines++;
+			text = true;
+		}
+		if (off < len && p[off] == '\n')
+			off++;
+		if (lines >= 200)
+			break;
+	}
+	if (!text)
+		print_hex_dump(KERN_INFO, "fp-stage3g: ta-log raw ", DUMP_PREFIX_OFFSET,
+			       16, 1, p, min_t(u32, len, 256), false);
+	else
+		pr_info("fp-stage3g: %s ta-log end: %u lines, %u bytes\n", tag,
+			lines, off);
+}
+
+/*
  * One sendRequest: four IB (request/reply headers, offsets, is64), two OB (the same headers), four IO (one
  * 4 KiB SHM-bridged memory object carrying the packet and reply, three NULL). Every ret/result/status and the
  * reply are logged; @reply may copy out the payload.
@@ -819,6 +861,8 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 		(int)fp_rd32(buf + FP_QUERY_RESULT));
 	pr_info("fp-stage3g: %s reply header %*phN\n", tag,
 		(int)sizeof(rsp_out), rsp_out);
+	if (dump && extra)
+		fp_dump_ta_log(tag, buf + len, extra);
 
 	if (!ret && !result) {
 		if (dump)
