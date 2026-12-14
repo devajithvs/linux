@@ -1022,26 +1022,59 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	if (ret)
 		return ret;
 
-	/* 2020 SET_HMACKEY, the stock length and key offset. */
-	memset(reply, 0, sizeof(reply));
-	ret = fp_request(qc, app, "SET_HMACKEY(2020) 256-byte key", FP_CMD_SET_HMACKEY,
-			 FP_CMD_SET_HMACKEY_LEN, FP_EXTRA_LEN, false,
-			 fp_fill_hmackey, &token, reply, sizeof(reply));
-	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-	pr_info("fp-stage3g: SET_HMACKEY(2020) status %d\n", status);
-	if (ret || status)
-		return ret ? ret : -EIO;
+	/*
+	 * One boot, three candidate keys, each followed by its own 2006. The TA's HMAC input is the
+	 * token's first 37 bytes (F0781's fp_generate_hmac call at 0x15bf4 passes len 0x25); what it
+	 * rejects is the key. Candidate 0 is Weirdfish's empty key with no 2020; 1 is our 256-byte key
+	 * sent through 2020 and used for the HMAC; 2 is 2020's key but an empty-key HMAC (the shape if
+	 * fp_set_hmackey refuses the blob). The first zero ends the run.
+	 */
+	struct {
+		const char *name;
+		bool setkey;
+		const u8 *key;
+		size_t keylen;
+	} cand[] = {
+		{ "no 2020, empty-key HMAC", false, NULL, 0 },
+		{ "2020 key, HMAC with the same 256-byte key", true, token.key,
+		  sizeof(token.key) },
+		{ "2020 key, empty-key HMAC", true, NULL, 0 },
+	};
+	int c;
 
-	/* 2006 ENROLL with the minted token; challenge %#llx, timestamp %llu. */
-	memset(reply, 0, sizeof(reply));
-	ret = fp_request(qc, app, "ENROLL(2006) minted token", FP_CMD_ENROLL,
-			 FP_CMD_ENROLL_LEN, FP_EXTRA_LEN, true, fp_fill_enrol,
-			 &token, reply, sizeof(reply));
-	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-	pr_info("fp-stage3g: ENROLL(2006) challenge %#llx timestamp %llu status %d\n",
-		token.challenge, token.timestamp, status);
-	if (ret || status)
-		return ret ? ret : -EIO;
+	for (c = 0; c < ARRAY_SIZE(cand); c++) {
+		if (cand[c].setkey) {
+			memset(reply, 0, sizeof(reply));
+			ret = fp_request(qc, app, "SET_HMACKEY(2020) 256-byte key",
+					 FP_CMD_SET_HMACKEY, FP_CMD_SET_HMACKEY_LEN,
+					 FP_EXTRA_LEN, false, fp_fill_hmackey, &token,
+					 reply, sizeof(reply));
+			status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+			pr_info("fp-stage3g: SET_HMACKEY(2020) status %d\n", status);
+			if (ret || status)
+				return ret ? ret : -EIO;
+		}
+		ret = fp_hmac_sha256(cand[c].key ? cand[c].key : (const u8 *)"",
+				     cand[c].keylen, prefix, sizeof(prefix),
+				     token.hmac);
+		if (ret)
+			return ret;
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, cand[c].name, FP_CMD_ENROLL,
+				 FP_CMD_ENROLL_LEN, FP_EXTRA_LEN, true, fp_fill_enrol,
+				 &token, reply, sizeof(reply));
+		status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		pr_info("fp-stage3g: ENROLL(2006) candidate %d (%s) challenge %#llx timestamp %llu status %d\n",
+			c, cand[c].name, token.challenge, token.timestamp, status);
+		if (!ret && !status) {
+			pr_info("fp-stage3g: token accepted by candidate %d\n", c);
+			break;
+		}
+	}
+	if (c == ARRAY_SIZE(cand)) {
+		pr_err("fp-stage3g: no candidate token accepted; 108 is the HMAC check\n");
+		return -EIO;
+	}
 	if (!enrol_after)
 		return 0;
 
