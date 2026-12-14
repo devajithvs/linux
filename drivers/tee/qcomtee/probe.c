@@ -1143,6 +1143,13 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
 #define FP_KM5_GET_VERSION	0x200
 #define FP_KM5_SET_VERSION	0x3121
 #define FP_KM5_CONFIGURE	0x2116
+#define FP_KM5_HMAC_PARAMS	0x220e	/* GET_HMAC_SHARING_PARAMS: the 4-byte command only */
+#define FP_KM5_HMAC_COMPUTE	0x220f	/* COMPUTE_SHARED_HMAC: map {43: bstr(seed||nonce)} */
+/* The HMAC-sharing map keys (F0786): 41 seed, 42 nonce, 43 params vector, 44 shared HMAC. */
+#define FP_KM5_CBOR_SEED	41
+#define FP_KM5_CBOR_NONCE	42
+#define FP_KM5_CBOR_PARAMS	43
+#define FP_KM5_CBOR_SHARED	44
 
 /* CBOR the stock HAL sends: SET_VERSION {11: 300}. */
 static const u8 fp_km_cbor_set_version[] = { 0xa1, 0x0b, 0x19, 0x01, 0x2c };
@@ -1255,6 +1262,140 @@ static int fp_km5_send(struct qcomtee_object_invoke_ctx *oic,
 	return ret ? ret : (result ? -EIO : (status ? -EIO : 0));
 }
 
+/*
+ * The KeyMint HMAC-sharing exchange (F0785's open item, decoded from the phone's own libraries). The stock
+ * HAL's KeymasterHalDevice::get_hmac_sharing_parameters 0x35cd8 sends 0x220e with no payload and
+ * deserializeClientGetHmacParams 0x3d270 parses a CBOR map whose integer keys 0x29/0x2a hold the 32-byte
+ * seed and nonce (it copies them into params[0..32) and params[32..64)); compute_shared_hmac 0x35eb0 sends
+ * 0x220f built by serializeClientComputeHmacParams 0x3d598 as a map {43: bstr} of 64-byte seed||nonce
+ * records, and parses a map {44: bstr(32)}. The TA's own handlers agree: keymaster64.img's op table maps
+ * 0x220e -> 0x70f4 and 0x220f -> 0x7268; the compute handler at 0x7300 requires the byte string to be a
+ * multiple of 64 bytes with seed at +0 and nonce at +0x20, and its success path (0x38f4c) writes label 0x2c.
+ * Only lengths and hashes of replies are logged; the seed, the nonce and the shared HMAC are never printed.
+ */
+struct fp_km5_cbor {
+	const u8 *p;
+	const u8 *end;
+};
+
+/* One definite-length CBOR head: @major is the major type, @val the argument (count, length or integer). */
+static int fp_km5_cbor_head(struct fp_km5_cbor *c, u8 *major, u64 *val)
+{
+	u8 b, ai;
+	u64 v = 0;
+	int i, n;
+
+	if (c->p >= c->end)
+		return -EINVAL;
+	b = *c->p++;
+	*major = b >> 5;
+	ai = b & 0x1f;
+	if (ai < 24) {
+		*val = ai;
+		return 0;
+	}
+	n = ai == 24 ? 1 : ai == 25 ? 2 : ai == 26 ? 4 : ai == 27 ? 8 : 0;
+	if (!n || (size_t)(c->end - c->p) < n)
+		return -EINVAL;
+	for (i = 0; i < n; i++)
+		v = (v << 8) | *c->p++;
+	*val = v;
+	return 0;
+}
+
+/* Parse the 0x220e reply map {41: bstr(seed 32), 42: bstr(nonce 32)} into a 64-byte seed||nonce record. */
+static int fp_km5_hmac_params(const u8 *data, u32 len, u8 params[64])
+{
+	struct fp_km5_cbor c = { .p = data, .end = data + len };
+	const u8 *p;
+	u64 n, i, key, blen;
+	u8 major;
+	bool seed = false, nonce = false;
+
+	if (fp_km5_cbor_head(&c, &major, &n) || major != 5)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (fp_km5_cbor_head(&c, &major, &key) || major != 0)
+			return -EINVAL;
+		if (fp_km5_cbor_head(&c, &major, &blen) || major != 2)
+			return -EINVAL;
+		if (blen > (u64)(c.end - c.p))
+			return -EINVAL;
+		p = c.p;
+		c.p += blen;
+		pr_info("fp-stage3g: km5 0x220e reply entry key %llu, byte string %llu B\n",
+			key, blen);
+		if (key == FP_KM5_CBOR_SEED) {
+			memcpy(params, p, blen < 32 ? (size_t)blen : 32);
+			seed = blen >= 32;
+		} else if (key == FP_KM5_CBOR_NONCE) {
+			memcpy(params + 32, p, blen < 32 ? (size_t)blen : 32);
+			nonce = blen >= 32;
+		}
+	}
+	return seed && nonce ? 0 : -EINVAL;
+}
+
+/* 0x220e -> 0x220f. A non-zero return means the TA still considers negotiation unfinished. */
+static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
+			     struct qcomtee_object *app)
+{
+	u8 params[64] = { 0 }, rsp[128];
+	u8 req[4 + 4 + 64];
+	u32 rlen = 0;
+	int ret;
+
+	/* 1. 0x220e GET_HMAC_SHARING_PARAMS: the request is the command word alone. */
+	memset(rsp, 0, sizeof(rsp));
+	fp_wr32(req, FP_KM5_HMAC_PARAMS);
+	ret = fp_km5_send(oic, app, "GET_HMAC_SHARING_PARAMS", req, 4, rsp,
+			  sizeof(rsp), NULL, 0, &rlen);
+	if (ret) {
+		pr_err("fp-stage3g: km5 0x220e answered %d\n", ret);
+		return ret;
+	}
+	ret = fp_km5_hmac_params(rsp, rlen, params);
+	if (ret) {
+		pr_err("fp-stage3g: km5 0x220e reply is not map{41: bstr, 42: bstr}\n");
+		return ret;
+	}
+	pr_info("fp-stage3g: km5 0x220e seed and nonce decoded into a 64-byte record\n");
+
+	/* 2. 0x220f COMPUTE_SHARED_HMAC: map {43: bstr(seed||nonce 64 B)}. */
+	fp_wr32(req, FP_KM5_HMAC_COMPUTE);
+	req[4] = 0xa1;			/* map of one pair */
+	req[5] = 0x18;			/* uint with a one-byte argument follows */
+	req[6] = FP_KM5_CBOR_PARAMS;	/* 43 */
+	req[7] = 0x58;			/* byte string with a one-byte length */
+	req[8] = 64;
+	memcpy(req + 9, params, sizeof(params));
+	memset(rsp, 0, sizeof(rsp));
+	ret = fp_km5_send(oic, app, "COMPUTE_SHARED_HMAC", req, 9 + sizeof(params),
+			  rsp, sizeof(rsp), NULL, 0, &rlen);
+	if (ret) {
+		pr_err("fp-stage3g: km5 0x220f answered %d\n", ret);
+		return ret;
+	}
+
+	/* 3. The reply is map {44: bstr(32)}; the TA keeps the derived key, so only its shape is checked. */
+	{
+		struct fp_km5_cbor c = { .p = rsp, .end = rsp + rlen };
+		u64 n, key, blen;
+		u8 major;
+
+		if (fp_km5_cbor_head(&c, &major, &n) || major != 5 || n != 1 ||
+		    fp_km5_cbor_head(&c, &major, &key) || major != 0 ||
+		    key != FP_KM5_CBOR_SHARED ||
+		    fp_km5_cbor_head(&c, &major, &blen) || major != 2 ||
+		    blen != 32) {
+			pr_err("fp-stage3g: km5 0x220f reply is not map{44: bstr(32)}\n");
+			return -EINVAL;
+		}
+	}
+	pr_info("fp-stage3g: km5 0x220f answered 0 with key 44 present; HMAC sharing is done\n");
+	return 0;
+}
+
 static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
 		      int *nkeys)
 {
@@ -1338,6 +1479,15 @@ static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
 			  &rlen);
 	if (ret)
 		pr_err("fp-stage3g: km5 CONFIGURE 0x2116 answered %d; 0x205 is still asked for\n",
+		       ret);
+
+	/*
+	 * 2b. The stock Keymaster HAL's HMAC sharing, absent until now: 0x220e then 0x220f. Both are
+	 * non-fatal so the 0x205 status still names the TA's answer either way.
+	 */
+	ret = fp_km5_hmac_share(oic, app);
+	if (ret)
+		pr_err("fp-stage3g: km5 HMAC sharing did not complete (%d); 0x205 is still asked for\n",
 		       ret);
 
 	/*
