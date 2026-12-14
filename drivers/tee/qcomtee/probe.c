@@ -1678,17 +1678,26 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 		for (i = 0; i < FP_HMACKEY_LEN; i++)
 			token.key[i] = (u8)i;
 
-	/* The token's 37-byte prefix is what HMAC-SHA256 covers (HMAC field excluded). */
+	/* The token's 37-byte prefix is what HMAC-SHA256 covers (HMAC field excluded); the challenge and
+	 * timestamp are filled per attempt. */
 	prefix[0] = 0;
-	put_unaligned_le64(token.challenge, prefix + 1);
 	put_unaligned_le64(0, prefix + 9);
 	put_unaligned_le64(0, prefix + 17);
 	put_unaligned_le32(1, prefix + 25);
-	put_unaligned_le64(token.timestamp, prefix + 29);
-	ret = fp_hmac_sha256(token.key, sizeof(token.key), prefix, sizeof(prefix),
-			     token.hmac);
-	if (ret)
-		return ret;
+
+	/* The keymaster key goes in with one 2020: a third 2020 in one session was refused (-90) in
+	 * boot 2, and the TA keeps the key, so every 2006 attempt below reuses it. */
+	if (km_key) {
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "SET_HMACKEY(2020) once, raw 0x205 response",
+				 FP_CMD_SET_HMACKEY, FP_CMD_SET_HMACKEY_LEN,
+				 FP_EXTRA_LEN, false, fp_fill_hmackey, &token,
+				 reply, sizeof(reply));
+		status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		pr_info("fp-stage3g: SET_HMACKEY(2020) once status %d\n", status);
+		if (ret || status)
+			return ret ? ret : -EIO;
+	}
 
 	/*
 	 * One boot, all candidate HMAC keys, each followed by its own 2006. The TA's HMAC input is the
@@ -1716,27 +1725,24 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 
 	if (km_key) {
 		memcpy(shared_pad, km_shared ? km_shared : token.key, 32);
-		cand[0] = (typeof(cand[0])){ "2020 raw response, HMAC the shared key",
-					     true, km_shared, 32 };
-		cand[1] = (typeof(cand[1])){ "2020 raw response, HMAC the shared key padded to 256",
-					     true, shared_pad, FP_HMACKEY_LEN };
-		cand[2] = (typeof(cand[2])){ "2020 raw response, HMAC 256 zero bytes",
+		cand[0] = (typeof(cand[0])){ "2020 raw response, HMAC 256 zero bytes",
 					     true, zero_key, FP_HMACKEY_LEN };
-		cand[3] = (typeof(cand[3])){ "2020 raw response, HMAC 32 zero bytes",
+		cand[1] = (typeof(cand[1])){ "2020 raw response, HMAC 32 zero bytes",
 					     true, zero_key, 32 };
+		cand[2] = (typeof(cand[2])){ "2020 raw response, HMAC the shared key",
+					     true, km_shared ? km_shared : token.key,
+					     km_shared ? 32 : FP_HMACKEY_LEN };
+		cand[3] = (typeof(cand[3])){ "2020 raw response, HMAC the shared key padded to 256",
+					     true, shared_pad, FP_HMACKEY_LEN };
 		cand[4] = (typeof(cand[4])){ "2020 raw response, HMAC its first 32 B",
 					     true, token.key, 32 };
 		cand[5] = (typeof(cand[5])){ "2020 raw response, HMAC the key blob",
 					     true, token.key + 12, 32 };
 		ncand = ARRAY_SIZE(cand);
-		if (!km_shared) {
-			cand[0].key = token.key;
-			cand[0].keylen = FP_HMACKEY_LEN;
-		}
 	}
 
 	for (c = 0; c < ncand; c++) {
-		if (cand[c].setkey) {
+		if (!km_key && cand[c].setkey) {
 			memset(reply, 0, sizeof(reply));
 			ret = fp_request(qc, app, "SET_HMACKEY(2020) 256-byte key",
 					 FP_CMD_SET_HMACKEY, FP_CMD_SET_HMACKEY_LEN,
@@ -1747,6 +1753,21 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 			if (ret || status)
 				return ret ? ret : -EIO;
 		}
+		/* Each 2006 that follows the first gets its own 2005: the TA stores one challenge. */
+		if (km_key && c) {
+			memset(reply, 0, sizeof(reply));
+			ret = fp_request(qc, app, "PRE_ENROLL(2005) retry",
+					 FP_CMD_PRE_ENROLL, FP_CMD_PRE_ENROLL_LEN,
+					 FP_EXTRA_LEN, true, NULL, NULL, reply,
+					 sizeof(reply));
+			if (ret)
+				return ret;
+			token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
+				(reply + FP_PRE_ENROLL_CHALLENGE)));
+			token.timestamp = ktime_get_real_seconds();
+		}
+		put_unaligned_le64(token.challenge, prefix + 1);
+		put_unaligned_le64(token.timestamp, prefix + 29);
 		ret = fp_hmac_sha256(cand[c].key ? cand[c].key : (const u8 *)"",
 				     cand[c].keylen, prefix, sizeof(prefix),
 				     token.hmac);
