@@ -154,12 +154,10 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 }
 
 static struct snd_soc_dai_link_component sc8280xp_voice_cpu_p = {
-	.name = "q6apm-dai",
 	.dai_name = "VOICEMMODE1p",
 };
 
 static struct snd_soc_dai_link_component sc8280xp_voice_cpu_c = {
-	.name = "q6apm-dai",
 	.dai_name = "VOICEMMODE1c",
 };
 
@@ -171,13 +169,21 @@ static struct snd_soc_dai_link_component sc8280xp_voice_cpu_c = {
  */
 static int sc8280xp_add_voice_links(struct snd_soc_card *card)
 {
+	struct device_node *dais;
 	struct snd_soc_dai_link *links, *link;
 	int n = card->num_links;
+
+	dais = of_find_compatible_node(NULL, NULL, "qcom,q6apm-dais");
+	if (!dais)
+		return -EPROBE_DEFER;
 
 	links = devm_kcalloc(card->dev, n + 2, sizeof(*links), GFP_KERNEL);
 	if (!links)
 		return -ENOMEM;
 	memcpy(links, card->dai_link, n * sizeof(*links));
+
+	sc8280xp_voice_cpu_p.of_node = dais;
+	sc8280xp_voice_cpu_c.of_node = dais;
 
 	link = &links[n];
 	link->name = "VOICEMMODE1p";
