@@ -1853,6 +1853,113 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	return 0;
 }
 
+/*
+ * H9 (F0788): the only client-computable 2006 token. No 2020 in this TA boot, so the TA's stored HMAC key
+ * length is the BSS zero. Candidate 0 sends the token's HMAC field as 32 zero bytes — the value if
+ * qsee_hmac(keylen 0) fails without writing (its return is ignored and the buffer was just zeroed).
+ * Only a 108 from candidate 0 earns candidate 1: a fresh 2005 and HMAC-SHA256("", token[0..37)) — the
+ * value if a zero-length key is a legal HMAC key. An accepted 2006 is followed by one 2007 without a
+ * finger in the same boot.
+ */
+static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app)
+{
+	static const struct {
+		u32 cmd, len;
+	} setup[] = {
+		{ FP_CMD_SET_ACTIVE_GROUP, FP_CMD_SET_ACTIVE_GROUP_LEN },
+		{ FP_CMD_GET_DCSINFO, FP_CMD_GET_DCSINFO_LEN },
+		{ FP_CMD_GET_AUTH_ID, FP_CMD_GET_AUTH_ID_LEN },
+		{ FP_CMD_ENUMERATE, FP_CMD_ENUMERATE_LEN },
+	};
+	struct fp_token token = { 0 };
+	u8 prefix[37] = { 0 };
+	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
+	int c, i, ret, status, accepted = -1;
+
+	/* The stock session start; no 2020 is ever sent in this mode. */
+	ret = fp_request(qc, app, "SET_ACTIVE_GROUP(2002)", FP_CMD_SET_ACTIVE_GROUP,
+			 FP_CMD_SET_ACTIVE_GROUP_LEN, FP_EXTRA_LEN, false,
+			 fp_fill_active_group, NULL, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	for (i = 1; i < ARRAY_SIZE(setup); i++) {
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "token setup", setup[i].cmd, setup[i].len,
+				 FP_EXTRA_LEN, false, NULL, NULL, reply, sizeof(reply));
+		if (ret)
+			return ret;
+	}
+
+	/* 2005 PRE_ENROLL: one challenge now; candidate 1 gets its own fresh 2005. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "PRE_ENROLL(2005)", FP_CMD_PRE_ENROLL,
+			 FP_CMD_PRE_ENROLL_LEN, FP_EXTRA_LEN, true, NULL, NULL,
+			 reply, sizeof(reply));
+	if (ret)
+		return ret;
+	token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
+						    (reply + FP_PRE_ENROLL_CHALLENGE)));
+
+	for (c = 0; c < 2; c++) {
+		if (c) {
+			memset(reply, 0, sizeof(reply));
+			ret = fp_request(qc, app, "PRE_ENROLL(2005) retry",
+					 FP_CMD_PRE_ENROLL, FP_CMD_PRE_ENROLL_LEN,
+					 FP_EXTRA_LEN, true, NULL, NULL, reply,
+					 sizeof(reply));
+			if (ret)
+				return ret;
+			token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
+				(reply + FP_PRE_ENROLL_CHALLENGE)));
+		}
+		token.timestamp = ktime_get_real_seconds();
+		prefix[0] = 0;
+		put_unaligned_le64(token.challenge, prefix + 1);
+		put_unaligned_le64(0, prefix + 9);	/* user id */
+		put_unaligned_le64(0, prefix + 17);	/* authenticator id */
+		put_unaligned_le32(1, prefix + 25);	/* type: fingerprint */
+		put_unaligned_le64(token.timestamp, prefix + 29);
+		memset(token.hmac, 0, sizeof(token.hmac));
+		if (c) {
+			ret = fp_hmac_sha256((const u8 *)"", 0, prefix,
+					     sizeof(prefix), token.hmac);
+			if (ret)
+				return ret;
+		}
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app,
+				 c ? "ENROLL(2006) empty-key HMAC" : "ENROLL(2006) zero HMAC",
+				 FP_CMD_ENROLL, FP_CMD_ENROLL_LEN, FP_EXTRA_LEN,
+				 true, fp_fill_enrol, &token, reply, sizeof(reply));
+		if (ret)
+			return ret;
+		status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+		pr_info("fp-stage3g: H9 2006 candidate %d (%s) challenge %#llx status %d\n",
+			c, c ? "HMAC-SHA256(\"\", token[0..37))" : "32 zero bytes",
+			token.challenge, status);
+		if (!status) {
+			accepted = c;
+			break;
+		}
+	}
+	if (accepted < 0) {
+		pr_err("fp-stage3g: H9 no 2020 token accepted; 108 is the HMAC check\n");
+		return -EIO;
+	}
+
+	/* H9: 2006 answered 0, so run one 2007 without a finger in the same boot. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "ENROLL_DOWN(2007) no finger",
+			 FP_CMD_ENROLL_DOWN, FP_CMD_ENROLL_DOWN_LEN, FP_EXTRA_LEN,
+			 true, NULL, NULL, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: H9 2007 without a finger status %d\n", status);
+
+	return 0;
+}
+
 static void fp_log_spi_init_reply(const u8 *buf)
 {
 	char name[33];
@@ -2276,6 +2383,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * Trigger mode: 1 = F0778's zero-token session; 2 = the token order (2005, 2020, 2006) and stop;
 	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test);
 	 * 4 = H1+H2: keymaster64 cmd 0x205, then 2020 with that response and 2006, then one 2007 (H3).
+	 * 6 = H9 (F0788): the stock start and 2005, no 2020, 2006 with 32 zero bytes, then only on 108
+	 *     HMAC-SHA256("", token[0..37)), then one 2007 if 2006 answered 0.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
@@ -2283,11 +2392,14 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		else
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
-	if (mode == 2 || mode == 3 || mode == 4 || mode == 5) {
+	if (mode == 2 || mode == 3 || mode == 4 || mode == 5 || mode == 6) {
 		if (mode == 5 && have_km) {
 			ret = fp_session_token(qc, jv_app, false, km_keys[0],
 					       have_shared ? km_shared : NULL);
 			pr_info("fp-stage3g: token session mode 5 -> %d\n", ret);
+		} else if (mode == 6) {
+			ret = fp_session_no2020(qc, jv_app);
+			pr_info("fp-stage3g: token session mode 6 -> %d\n", ret);
 		} else {
 			ret = fp_session_token(qc, jv_app, mode == 3,
 					       have_km ? km_keys[0] : NULL, NULL);
@@ -2323,7 +2435,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '5')
+	if (buf[0] >= '1' && buf[0] <= '6')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
