@@ -1134,17 +1134,16 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
 
 struct fp_km_shape {
 	const char *name;
-	u32 ib0[4];
+	u8 kind;
 	u32 flag;
-	bool ptr;
 };
 
 static const struct fp_km_shape fp_km_shapes[FP_KM5_SHAPES] = {
-	{ "len+4",  { FP_KM_CMD_LEN, 0, 0, 0 }, 4, false },	/* F0783's shape */
-	{ "len+1",  { FP_KM_CMD_LEN, 0, 0, 0 }, 1, false },
-	{ "len+8",  { FP_KM_CMD_LEN, 0, 0, 0 }, 8, false },
-	{ "ptr+1",  { 0, 0, 0, 0 }, 1, true },
-	{ "ptr+4",  { 0, 0, 0, 0 }, 4, true },
+	{ "s16/len/4", 0, 4 },	/* F0783's shape: 16-byte offsets block, first word 4 */
+	{ "s4/len/1", 1, 1 },	/* the library's 4-byte app-id flag */
+	{ "s4/len/4", 1, 4 },
+	{ "s4/off/1", 2, 1 },	/* block {request offset, len, response offset, space}, sent twice */
+	{ "s4/va/1", 3, 1 },	/* the same block with the shared buffer's kernel address */
 };
 
 /*
@@ -1177,16 +1176,21 @@ static int fp_km5_send(struct qcomtee *qc, struct qcomtee_object *app,
 	memset(buf, 0, FP_KM_SB_LEN);
 	memcpy(buf, payload, len);
 
-	memcpy(req, shape->ib0, sizeof(req));
-	if (shape->ptr) {
-		/* The stock library's block: request buffer, length, response buffer, response space. */
-		fp_wr32(req + 0x0, (u32)(uintptr_t)buf);
+	/*
+	 * Kinds 2 and 3 are the stock library's 64-byte block {request, length, response, space}, sent as both
+	 * IB0 and IB1 (libQSEEComAPI 0xc0cc-0xc124 stores it twice); kinds 0/1 only carry the request length.
+	 */
+	if (shape->kind >= 2) {
+		u32 base = shape->kind == 3 ? (u32)(uintptr_t)buf : 0;
+
+		fp_wr32(req + 0x0, base);
 		fp_wr32(req + 0x8, len);
-		fp_wr32(req + 0x10, (u32)(uintptr_t)(buf + alen));
+		fp_wr32(req + 0x10, base + alen);
 		fp_wr32(req + 0x18, FP_KM_SB_LEN - alen);
-	}
-	if (!shape->ptr)
+		memcpy(rsp, req, sizeof(req));
+	} else {
 		fp_wr32(req, len);
+	}
 	offsets[0] = shape->flag;
 
 	ret = qcomtee_memobj_kernel_buf(&mem, shm);
@@ -1208,7 +1212,7 @@ static int fp_km5_send(struct qcomtee *qc, struct qcomtee_object *app,
 	u[1].b.addr = rsp;
 	u[1].b.size = sizeof(rsp);
 	u[2].b.addr = offsets;
-	u[2].b.size = sizeof(offsets);
+	u[2].b.size = shape->kind == 0 ? sizeof(offsets) : sizeof(u32);
 	u[3].b.addr = &is64;
 	u[3].b.size = sizeof(is64);
 	u[4].type = QCOMTEE_ARG_TYPE_OB;
