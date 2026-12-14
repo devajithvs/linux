@@ -1340,7 +1340,7 @@ static int fp_km5_hmac_params(const u8 *data, u32 len, u8 params[64])
 /* One 0x220f: the command word followed by the map {43: bstr(@rec_len)}. */
 static int fp_km5_hmac_compute(struct qcomtee_object_invoke_ctx *oic,
 			       struct qcomtee_object *app, const char *tag,
-			       const u8 *rec, u32 rec_len)
+			       const u8 *rec, u32 rec_len, u8 shared[32])
 {
 	u8 req[4 + 5 + 128] = { 0 };
 	u8 rsp[160];
@@ -1363,7 +1363,9 @@ static int fp_km5_hmac_compute(struct qcomtee_object_invoke_ctx *oic,
 	if (ret)
 		return ret;
 
-	/* The reply is map {44: bstr(32)}; the TA keeps the derived key, so only its shape is checked. */
+	/* The reply is map {44: bstr(32)}: the shared HMAC key, which is also the 32 bytes keymaster64
+	 * encapsulates in 0x205 (TA 0x82e8 selector 4 reads its ready flag at 0x5f4f0 and the key at
+	 * 0x5f490), so this is the key the fingerprint TA stores after decapsulating 2020. */
 	c.p = rsp;
 	c.end = rsp + rlen;
 	if (fp_km5_cbor_head(&c, &major, &n) || major != 5 || n != 1 ||
@@ -1373,11 +1375,12 @@ static int fp_km5_hmac_compute(struct qcomtee_object_invoke_ctx *oic,
 		pr_err("fp-stage3g: km5 %s reply is not map{44: bstr(32)}\n", tag);
 		return -EINVAL;
 	}
+	memcpy(shared, c.p, 32);
 	return 0;
 }
 
 static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
-			     struct qcomtee_object *app)
+			     struct qcomtee_object *app, u8 shared[32])
 {
 	u8 params[64] = { 0 }, alt[128];
 	u8 rsp[160], req[8];
@@ -1412,7 +1415,7 @@ static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
 
 	/* The stock record: seed||nonce, 64 bytes. */
 	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC seed||nonce",
-				  params, 64);
+				  params, 64, shared);
 	if (!ret)
 		goto done;
 
@@ -1420,14 +1423,14 @@ static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
 	memcpy(alt, params + 32, 32);
 	memcpy(alt + 32, params, 32);
 	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC nonce||seed",
-				  alt, 64);
+				  alt, 64, shared);
 	if (!ret)
 		goto done;
 
 	memcpy(alt, params, 64);
 	memcpy(alt + 64, params, 64);
 	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC two records",
-				  alt, 128);
+				  alt, 128, shared);
 	if (!ret)
 		goto done;
 
@@ -1435,7 +1438,7 @@ static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
 	memset(alt + 64, 0, 8);
 	alt[64] = 32;			/* seed length the 72-byte record carries at +0x40 */
 	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC seed length",
-				  alt, 72);
+				  alt, 72, shared);
 done:
 	if (ret) {
 		pr_err("fp-stage3g: km5 0x220f answered %d on every record shape\n", ret);
@@ -1445,18 +1448,17 @@ done:
 	return 0;
 }
 
-static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
-		      int *nkeys)
+static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
+		      u8 shared[32], bool *have_shared)
 {
-	static const u32 key_off[FP_KM5_MAX_KEYS] = { 8, 4, 12 };
 	struct qcomtee_object_invoke_ctx *oic;
 	struct qcomtee_object *env, *client, *name_obj, *app;
 	const char *name = FP_KM_NAME;
 	u8 payload[64], raw[512] = { 0 };
 	u32 uid = FP_IAPPCLIENT_UID, opener = FP_KM5_OPENER_UID, rlen = 0;
-	int ret, err = 0, i, n;
+	int ret, err = 0;
 
-	*nkeys = 0;
+	*have_shared = false;
 	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
 	if (!oic)
 		return -ENOMEM;
@@ -1534,15 +1536,18 @@ static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
 	 * 2b. The stock Keymaster HAL's HMAC sharing, absent until now: 0x220e then 0x220f. Both are
 	 * non-fatal so the 0x205 status still names the TA's answer either way.
 	 */
-	ret = fp_km5_hmac_share(oic, app);
+	ret = fp_km5_hmac_share(oic, app, shared);
 	if (ret)
 		pr_err("fp-stage3g: km5 HMAC sharing did not complete (%d); 0x205 is still asked for\n",
 		       ret);
+	else
+		*have_shared = true;
 
 	/*
-	 * 3. The fingerprint HAL's 8-byte {0x205, 2}; the reply data is the HMAC key. The 512-byte raw
-	 * copy starts at the OB's first word, so the three candidate key offsets (sendCmd's +8, a raw
-	 * key behind a 4-byte status at +4, and a 12-byte TA header at +12) can all be tried this boot.
+	 * 3. The fingerprint HAL's 8-byte {0x205, 2}. The reply is the TA's wrapper {status, 12,
+	 * blob_len, encapsulated blob}: 0x205's handler at keymaster64 0x19d78 writes 0x0c at ob+4 and
+	 * the veneer's encapsulated length at ob+8, then the blob at ob+12. The 512-byte raw copy starts
+	 * at the OB's first word, which is exactly the 256-byte response the stock HAL forwards to 2020.
 	 */
 	fp_wr32(payload, FP_KM_CMD);
 	fp_wr32(payload + 4, FP_KM_ARG);
@@ -1559,25 +1564,15 @@ static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
 		goto out_app;
 	}
 
-	for (i = 0, n = 0; i < FP_KM5_MAX_KEYS; i++) {
-		u8 cand[FP_HMACKEY_LEN], sha[32];
-		int j;
-
-		memcpy(cand, raw + key_off[i], sizeof(cand));
-		for (j = 0; j < n; j++)
-			if (!memcmp(keys[j], cand, sizeof(cand)))
-				break;
-		if (j < n)
-			continue;
-		memcpy(keys[n], cand, sizeof(cand));
-		fp_sha256(cand, sizeof(cand), sha);
-		pr_info("fp-stage3g: km5 key candidate %d at ob+%u sha256=%*phN\n",
-			n, key_off[i], (int)sizeof(sha), sha);
-		n++;
-	}
-	*nkeys = n;
-	pr_info("fp-stage3g: km5 0x205 answered 0; %d distinct 256-byte candidates\n",
-		n);
+	/*
+	 * The stock HAL sends the whole 256-byte response through 2020 starting at its first word;
+	 * the fingerprint TA's fp_set_hmackey (uff_jv 0x1593c) reads be32(+4) as the blob offset and
+	 * be32(+8) as its byte length, requires offset+length <= 256 and decapsulates raw+offset with
+	 * qsee_decapsulate_inter_app_message (0x5728). So 2020 carries raw from offset 0, not the
+	 * 256-byte windows at ob+4/+8/+12 (F0786's three candidates, all 108).
+	 */
+	memcpy(key, raw, FP_HMACKEY_LEN);
+	pr_info("fp-stage3g: km5 0x205 answered 0; wrapper ob+0..11 %*phN\n", 12, raw);
 	ret = 0;
 
 out_app:
@@ -1628,13 +1623,16 @@ static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
  * token). @enrol_after runs the stock 2007/2004/2003/2008/2022/2102 per-touch cycle 20 times and then one
  * ENUMERATE, which is the morning's finger test; without it the boot stops after 2006 (no finger needed).
  *
- * @km_key is the 256-byte response from keymaster64 cmd 0x205 (H2): it is sent as-is through 2020 and the token
- * is HMAC'd with it. NULL keeps the invented-key candidates that F0781 measured at 108. A zero status on 2006
- * answers whether the key works; 105 is the challenge check, 108 the HMAC. With a key, an accepted 2006 is
- * followed by one 2007 without a finger (H3), so the morning test's first send is already recorded.
+ * @km_key is the 256-byte response from keymaster64 cmd 0x205 (H2): it is sent as-is through 2020 starting at
+ * its first word. @km_shared is the 32-byte key 0x220f returned (map key 44): the fingerprint TA decapsulates
+ * 2020's blob to exactly that key and HMACs the token with it, so the HMAC key is @km_shared, not @km_key.
+ * NULL keeps the invented-key candidates that F0781 measured at 108. A zero status on 2006 answers whether the
+ * key works; 105 is the challenge check, 108 the HMAC. With a key, an accepted 2006 is followed by one 2007
+ * without a finger (H3), so the morning test's first send is already recorded.
  */
 static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
-			    bool enrol_after, const u8 *km_key)
+			    bool enrol_after, const u8 *km_key,
+			    const u8 *km_shared)
 {
 	static const struct {
 		u32 cmd, len;
@@ -1714,12 +1712,16 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	int c;
 
 	if (km_key) {
-		cand[0] = (typeof(cand[0])){ "keymaster blob, HMAC the 256-byte blob",
-					     true, token.key, FP_HMACKEY_LEN };
-		cand[1] = (typeof(cand[1])){ "keymaster blob, HMAC its first 32 B",
+		cand[0] = (typeof(cand[0])){ "2020 raw response, HMAC the shared key",
+					     true, km_shared, 32 };
+		cand[1] = (typeof(cand[1])){ "2020 raw response, HMAC its first 32 B",
 					     true, token.key, 32 };
-		cand[2] = (typeof(cand[2])){ "keymaster blob, HMAC its last 32 B",
-					     true, token.key + FP_HMACKEY_LEN - 32, 32 };
+		cand[2] = (typeof(cand[2])){ "2020 raw response, HMAC the key blob",
+					     true, token.key + 12, 32 };
+		if (!km_shared) {
+			cand[0].key = token.key;
+			cand[0].keylen = FP_HMACKEY_LEN;
+		}
 	}
 
 	for (c = 0; c < ARRAY_SIZE(cand); c++) {
@@ -2050,8 +2052,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	struct qcomtee_object *jv_started = NULL_QCOMTEE_OBJECT;
 	struct qcomtee_object *jv_app;
 	u8 km_keys[FP_KM5_MAX_KEYS][FP_HMACKEY_LEN] = { 0 };
-	int nkm = 0;
-	bool have_km = false;
+	u8 km_shared[32] = { 0 };
+	bool have_km = false, have_shared = false;
 	u8 sha[32];
 	int ret, i;
 
@@ -2227,8 +2229,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 0x220e/0x220f did run before; only a 0x205 key continues into the token chain.
 	 */
 	if (mode == 5) {
-		ret = fp_km5_run(qc, km_keys, &nkm);
-		have_km = nkm > 0;
+		ret = fp_km5_run(qc, km_keys[0], km_shared, &have_shared);
+		have_km = !ret;
 		if (!have_km) {
 			pr_info("fp-stage3g: km5 no key (%d); the fingerprint chain is skipped\n",
 				ret);
@@ -2251,17 +2253,12 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	}
 	if (mode == 2 || mode == 3 || mode == 4 || mode == 5) {
 		if (mode == 5 && have_km) {
-			for (i = 0; i < nkm; i++) {
-				ret = fp_session_token(qc, jv_app, false,
-						       km_keys[i]);
-				pr_info("fp-stage3g: token session mode 5 key %d -> %d\n",
-					i, ret);
-				if (!ret)
-					break;
-			}
+			ret = fp_session_token(qc, jv_app, false, km_keys[0],
+					       have_shared ? km_shared : NULL);
+			pr_info("fp-stage3g: token session mode 5 -> %d\n", ret);
 		} else {
 			ret = fp_session_token(qc, jv_app, mode == 3,
-					       have_km ? km_keys[0] : NULL);
+					       have_km ? km_keys[0] : NULL, NULL);
 			pr_info("fp-stage3g: token session mode %d -> %d\n",
 				mode, ret);
 		}
