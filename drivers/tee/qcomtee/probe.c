@@ -1071,12 +1071,15 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 			break;
 		}
 	}
-	if (c == ARRAY_SIZE(cand)) {
+	if (c == ARRAY_SIZE(cand))
 		pr_err("fp-stage3g: no candidate token accepted; 108 is the HMAC check\n");
-		return -EIO;
-	}
 	if (!enrol_after)
-		return 0;
+		return c == ARRAY_SIZE(cand) ? -EIO : 0;
+	/*
+	 * Mode 3 keeps going even when no candidate token was accepted: its question is whether the TA's
+	 * enroll_down/capture path runs without an accepted 2006 and what the bright spot does to the
+	 * capture, which is the evidence the morning test is for.
+	 */
 
 	/* The stock per-touch cycle, up to 20 touches; a still finger yields no progress and the loop says so. */
 	for (i = 0; i < 20; i++) {
