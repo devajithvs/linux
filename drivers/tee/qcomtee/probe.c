@@ -1904,8 +1904,13 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
  * Only a 108 from candidate 0 earns candidate 1: a fresh 2005 and HMAC-SHA256("", token[0..37)) — the
  * value if a zero-length key is a legal HMAC key. An accepted 2006 is followed by one 2007 without a
  * finger in the same boot.
+ *
+ * H13 (F0792): empty_key_retry = false sends exactly one 2005 and the 32-zero-byte 2006 (mode 7, which
+ * also skips the 62-key 2101 replay in the caller) so the no-2101 boot differs from mode 6 in one
+ * variable. Mode 6 keeps both candidates.
  */
-static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app)
+static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
+			     bool empty_key_retry)
 {
 	static const struct {
 		u32 cmd, len;
@@ -1934,7 +1939,7 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app)
 			return ret;
 	}
 
-	/* 2005 PRE_ENROLL: one challenge now; candidate 1 gets its own fresh 2005. */
+	/* 2005 PRE_ENROLL: one challenge now; an empty-key retry gets its own fresh 2005. */
 	memset(reply, 0, sizeof(reply));
 	ret = fp_request(qc, app, "PRE_ENROLL(2005)", FP_CMD_PRE_ENROLL,
 			 FP_CMD_PRE_ENROLL_LEN, FP_EXTRA_LEN, true, NULL, NULL,
@@ -1944,7 +1949,7 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app)
 	token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
 						    (reply + FP_PRE_ENROLL_CHALLENGE)));
 
-	for (c = 0; c < 2; c++) {
+	for (c = 0; c < (empty_key_retry ? 2 : 1); c++) {
 		if (c) {
 			memset(reply, 0, sizeof(reply));
 			ret = fp_request(qc, app, "PRE_ENROLL(2005) retry",
@@ -2380,8 +2385,9 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * M1: the stock HAL's 62 GET_TA_CONFIG requests in capture order, the first (0x31) with no extra and the
 	 * other 61 with the 61,440-byte extra. The question is whether the 13 keys that answered 257 without the
 	 * extra now answer 0. Every key's payload result is logged, and the 62-key summary at the end.
+	 * H13: mode 7 skips this replay so the 2006 failure is not confounded by the replay's heap/config churn.
 	 */
-	{
+	if (mode != 7) {
 		u8 reply[FP_CMD_GET_TA_CONFIG_LEN] = { 0 };
 		unsigned int nz = 0;
 		int status;
@@ -2408,6 +2414,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		}
 		pr_info("fp-stage3g: M1 summary: %u of 62 GET_TA_CONFIG payload results non-zero\n",
 			nz);
+	} else {
+		pr_info("fp-stage3g: M1 62-key replay skipped in mode 7\n");
 	}
 
 	/*
@@ -2435,6 +2443,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 6 = H9 (F0788): the stock start and 2005, no 2020, 2006 with 32 zero bytes, then a fresh
 	 *     2005 and HMAC-SHA256("", token[0..37)) whatever the first answered, then one 2007 if
 	 *     either 2006 answered 0.
+	 * 7 = H13 (F0792): mode 6's session with no 62-key 2101 replay and one zero-HMAC 2006 only.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
@@ -2442,14 +2451,16 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		else
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
-	if (mode == 2 || mode == 3 || mode == 4 || mode == 5 || mode == 6) {
+	if (mode == 2 || mode == 3 || mode == 4 || mode == 5 || mode == 6 ||
+	    mode == 7) {
 		if (mode == 5 && have_km) {
 			ret = fp_session_token(qc, jv_app, false, km_keys[0],
 					       have_shared ? km_shared : NULL);
 			pr_info("fp-stage3g: token session mode 5 -> %d\n", ret);
-		} else if (mode == 6) {
-			ret = fp_session_no2020(qc, jv_app);
-			pr_info("fp-stage3g: token session mode 6 -> %d\n", ret);
+		} else if (mode == 6 || mode == 7) {
+			ret = fp_session_no2020(qc, jv_app, mode == 6);
+			pr_info("fp-stage3g: token session mode %d -> %d\n",
+				mode, ret);
 		} else {
 			ret = fp_session_token(qc, jv_app, mode == 3,
 					       have_km ? km_keys[0] : NULL, NULL);
@@ -2485,7 +2496,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '6')
+	if (buf[0] >= '1' && buf[0] <= '7')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
