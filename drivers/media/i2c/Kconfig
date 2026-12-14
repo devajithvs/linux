@@ -946,6 +946,13 @@ config VIDEO_DW9807_VCM
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
 
+config VIDEO_DW9827C
+	tristate "DW9827C lens voice coil support"
+	help
+	  This is a driver for the DW9827C closed-loop camera lens voice
+	  coil of the OnePlus Nord 4's main camera. It exposes the focus
+	  position as V4L2_CID_FOCUS_ABSOLUTE and a lens media entity.
+
 endif
 
 menu "Flash devices"
