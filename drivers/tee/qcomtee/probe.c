@@ -2064,23 +2064,6 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	}
 	fp_attempted = true;
 
-	/*
-	 * Mode 5 (F0785): the Keymaster session ABI first. Only a 0x200 that answers runs the configure
-	 * sequence and 0x205; only a key from 0x205 continues into the fingerprint chain below, so a refused
-	 * session costs two opens and one send and does not power the sensor.
-	 */
-	if (mode == 5) {
-		ret = fp_km5_run(qc, km_keys, &nkm);
-		have_km = nkm > 0;
-		if (!have_km) {
-			pr_info("fp-stage3g: km5 no key (%d); the fingerprint chain is skipped\n",
-				ret);
-			if (ret >= 0)
-				ret = -EIO;
-			goto out;
-		}
-	}
-
 	ret = fp_sensor_power_on();
 	if (ret) {
 		pr_err("fp-stage3g: sensor not powered; no TZ call made\n");
@@ -2235,6 +2218,24 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		}
 		pr_info("fp-stage3g: M1 summary: %u of 62 GET_TA_CONFIG payload results non-zero\n",
 			nz);
+	}
+
+	/*
+	 * Mode 5 (F0785/F0786): the Keymaster session runs with the fingerprint TA already started, because
+	 * 0x205's reply is encapsulated to the fpta app named by the TA config property "fpta_name"
+	 * (qsee_encapsulate_inter_app_message, TA 0x330): with the sensor TAs down it failed 0xff000ffc.
+	 * 0x220e/0x220f did run before; only a 0x205 key continues into the token chain.
+	 */
+	if (mode == 5) {
+		ret = fp_km5_run(qc, km_keys, &nkm);
+		have_km = nkm > 0;
+		if (!have_km) {
+			pr_info("fp-stage3g: km5 no key (%d); the fingerprint chain is skipped\n",
+				ret);
+			if (ret >= 0)
+				ret = -EIO;
+			goto out;
+		}
 	}
 
 	/*
