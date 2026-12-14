@@ -1020,21 +1020,24 @@ static int fp_km_send(struct qcomtee *qc, struct qcomtee_object *app,
 		FP_KM_CMD, FP_KM_ARG, buffer_len, ret, result,
 		(int)sizeof(rsp_out), rsp_out);
 
-	/* The response is the 2020 key field; only its length, ends and hash reach a log (never the key). */
-	if (!ret && !result) {
+	/* The response is the 2020 key field; only its length, ends and hash reach a log (never the key).
+	 * A zero first word in the 64-byte response header is the wrapper's success; -40 was the TA's answer
+	 * when the command length was wrong, and the shared buffer still held our command in that case. */
+	if (!ret && !result && !fp_rd32(rsp_out)) {
 		memcpy(rsp, buf, FP_KM_RSP_LEN);
 		ret = fp_sha256(rsp, FP_KM_RSP_LEN, sha);
 		pr_info("fp-stage3g: keymaster response %d B first4 %*phN last4 %*phN sha256=%*phN\n",
 			FP_KM_RSP_LEN, 4, rsp, 4, rsp + FP_KM_RSP_LEN - 4,
 			(int)sizeof(sha), sha);
 	} else {
-		pr_err("fp-stage3g: keymaster cmd did not complete; no response\n");
+		pr_err("fp-stage3g: keymaster cmd did not complete (rsp word %d); no response\n",
+		       (int)fp_rd32(rsp_out));
 	}
 
 	qcomtee_object_put(mem);
 	kfree(oic);
 
-	return ret ? ret : (result ? -EIO : 0);
+	return ret ? ret : ((result || fp_rd32(rsp_out)) ? -EIO : 0);
 }
 
 /*
@@ -1084,19 +1087,23 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
 	}
 
 	memset(key, 0, FP_HMACKEY_LEN);
-	ret = fp_km_send(qc, app, FP_KM_CMD_LEN, key);
-	if (!ret) {
-		for (i = 0; i < FP_HMACKEY_LEN; i++) {
-			if (key[i]) {
-				zero = false;
-				break;
-			}
+	/* The stock HAL starts this app with sb_size 4096; the command itself is 8 bytes. Try the shared
+	 * buffer length first, then the bare command length, and keep the first response the TA wrote. */
+	ret = fp_km_send(qc, app, FP_KM_SB_LEN, key);
+	if (ret) {
+		pr_info("fp-stage3g: keymaster buffer_len %d failed (%d); retrying with %d\n",
+			FP_KM_SB_LEN, ret, FP_KM_CMD_LEN);
+		ret = fp_km_send(qc, app, FP_KM_CMD_LEN, key);
+	}
+	for (i = 0; !ret && i < FP_HMACKEY_LEN; i++) {
+		if (key[i]) {
+			zero = false;
+			break;
 		}
 	}
-	if (ret || zero) {
-		pr_info("fp-stage3g: keymaster first send ret=%d empty=%d; retrying with buffer_len %d\n",
-			ret, zero, FP_KM_SB_LEN);
-		ret = fp_km_send(qc, app, FP_KM_SB_LEN, key);
+	if (!ret && zero) {
+		pr_info("fp-stage3g: keymaster response is empty\n");
+		ret = -EIO;
 	}
 
 	qcomtee_object_put(app);
