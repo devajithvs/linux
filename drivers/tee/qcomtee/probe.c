@@ -1113,7 +1113,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 			   reply, sizeof(reply));
 		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
 			i + 1, s2007, s2004, s2003, s2008);
-		msleep(800);
+		msleep(2000); /* ~2 s per touch: a person can lift and re-place the finger */
 	}
 
 	/* A saved template shows as a non-empty enumeration after the loop. */
