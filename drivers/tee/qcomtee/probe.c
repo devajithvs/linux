@@ -2370,10 +2370,11 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 
 	/*
 	 * Stage 3d: send 2100 to the started object (or the logged fallback); only if it answers 0 do the
-	 * 62-key replay and INIT follow.
+	 * 62-key replay and INIT follow. H15: 2100 carries the 61,440-byte extra so the TA log lines fp_init
+	 * writes here (sensor init, calibration) are captured; stock sends none, so the payload is unchanged.
 	 */
 	ret = fp_request(qc, jv_app, "INIT_TA_CONFIG(2100)",
-			 FP_CMD_INIT_TA_CONFIG, FP_CMD_INIT_TA_CONFIG_LEN, 0,
+			 FP_CMD_INIT_TA_CONFIG, FP_CMD_INIT_TA_CONFIG_LEN, FP_EXTRA_LEN,
 			 true, fp_fill_ta_config, NULL, NULL, 0);
 	if (ret) {
 		pr_err("fp-stage3g: the uff_jv handle refused 2100 (%d); the 62 keys and session are skipped\n",
