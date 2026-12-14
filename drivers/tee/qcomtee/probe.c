@@ -1337,11 +1337,50 @@ static int fp_km5_hmac_params(const u8 *data, u32 len, u8 params[64])
 }
 
 /* 0x220e -> 0x220f. A non-zero return means the TA still considers negotiation unfinished. */
+/* One 0x220f: the command word followed by the map {43: bstr(@rec_len)}. */
+static int fp_km5_hmac_compute(struct qcomtee_object_invoke_ctx *oic,
+			       struct qcomtee_object *app, const char *tag,
+			       const u8 *rec, u32 rec_len)
+{
+	u8 req[4 + 5 + 128] = { 0 };
+	u8 rsp[160];
+	struct fp_km5_cbor c;
+	u64 n, key, blen;
+	u32 rlen = 0;
+	u8 major;
+	int ret;
+
+	fp_wr32(req, FP_KM5_HMAC_COMPUTE);
+	req[4] = 0xa1;			/* map of one pair */
+	req[5] = 0x18;			/* uint with a one-byte argument follows */
+	req[6] = FP_KM5_CBOR_PARAMS;	/* 43 */
+	req[7] = 0x58;			/* byte string with a one-byte length */
+	req[8] = rec_len;
+	memcpy(req + 9, rec, rec_len);
+	memset(rsp, 0, sizeof(rsp));
+	ret = fp_km5_send(oic, app, tag, req, 9 + rec_len, rsp, sizeof(rsp),
+			  NULL, 0, &rlen);
+	if (ret)
+		return ret;
+
+	/* The reply is map {44: bstr(32)}; the TA keeps the derived key, so only its shape is checked. */
+	c.p = rsp;
+	c.end = rsp + rlen;
+	if (fp_km5_cbor_head(&c, &major, &n) || major != 5 || n != 1 ||
+	    fp_km5_cbor_head(&c, &major, &key) || major != 0 ||
+	    key != FP_KM5_CBOR_SHARED ||
+	    fp_km5_cbor_head(&c, &major, &blen) || major != 2 || blen != 32) {
+		pr_err("fp-stage3g: km5 %s reply is not map{44: bstr(32)}\n", tag);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
 			     struct qcomtee_object *app)
 {
-	u8 params[64] = { 0 }, rsp[128];
-	u8 req[4 + 4 + 64];
+	u8 params[64] = { 0 }, alt[128];
+	u8 rsp[160], req[8];
 	u32 rlen = 0;
 	int ret;
 
@@ -1361,36 +1400,46 @@ static int fp_km5_hmac_share(struct qcomtee_object_invoke_ctx *oic,
 	}
 	pr_info("fp-stage3g: km5 0x220e seed and nonce decoded into a 64-byte record\n");
 
-	/* 2. 0x220f COMPUTE_SHARED_HMAC: map {43: bstr(seed||nonce 64 B)}. */
+	/*
+	 * First the bare command: a request the parser cannot turn into a map. How the TA reports it
+	 * distinguishes a parse refusal from a record mismatch in the attempts below.
+	 */
 	fp_wr32(req, FP_KM5_HMAC_COMPUTE);
-	req[4] = 0xa1;			/* map of one pair */
-	req[5] = 0x18;			/* uint with a one-byte argument follows */
-	req[6] = FP_KM5_CBOR_PARAMS;	/* 43 */
-	req[7] = 0x58;			/* byte string with a one-byte length */
-	req[8] = 64;
-	memcpy(req + 9, params, sizeof(params));
 	memset(rsp, 0, sizeof(rsp));
-	ret = fp_km5_send(oic, app, "COMPUTE_SHARED_HMAC", req, 9 + sizeof(params),
-			  rsp, sizeof(rsp), NULL, 0, &rlen);
+	ret = fp_km5_send(oic, app, "COMPUTE_SHARED_HMAC empty", req, 4, rsp,
+			  sizeof(rsp), NULL, 0, &rlen);
+	pr_info("fp-stage3g: km5 0x220f with no payload returned %d\n", ret);
+
+	/* The stock record: seed||nonce, 64 bytes. */
+	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC seed||nonce",
+				  params, 64);
+	if (!ret)
+		goto done;
+
+	/* The same pair in the other order, then two records, then the seed-length (72-byte) variant. */
+	memcpy(alt, params + 32, 32);
+	memcpy(alt + 32, params, 32);
+	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC nonce||seed",
+				  alt, 64);
+	if (!ret)
+		goto done;
+
+	memcpy(alt, params, 64);
+	memcpy(alt + 64, params, 64);
+	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC two records",
+				  alt, 128);
+	if (!ret)
+		goto done;
+
+	memcpy(alt, params, 64);
+	memset(alt + 64, 0, 8);
+	alt[64] = 32;			/* seed length the 72-byte record carries at +0x40 */
+	ret = fp_km5_hmac_compute(oic, app, "COMPUTE_SHARED_HMAC seed length",
+				  alt, 72);
+done:
 	if (ret) {
-		pr_err("fp-stage3g: km5 0x220f answered %d\n", ret);
+		pr_err("fp-stage3g: km5 0x220f answered %d on every record shape\n", ret);
 		return ret;
-	}
-
-	/* 3. The reply is map {44: bstr(32)}; the TA keeps the derived key, so only its shape is checked. */
-	{
-		struct fp_km5_cbor c = { .p = rsp, .end = rsp + rlen };
-		u64 n, key, blen;
-		u8 major;
-
-		if (fp_km5_cbor_head(&c, &major, &n) || major != 5 || n != 1 ||
-		    fp_km5_cbor_head(&c, &major, &key) || major != 0 ||
-		    key != FP_KM5_CBOR_SHARED ||
-		    fp_km5_cbor_head(&c, &major, &blen) || major != 2 ||
-		    blen != 32) {
-			pr_err("fp-stage3g: km5 0x220f reply is not map{44: bstr(32)}\n");
-			return -EINVAL;
-		}
 	}
 	pr_info("fp-stage3g: km5 0x220f answered 0 with key 44 present; HMAC sharing is done\n");
 	return 0;
