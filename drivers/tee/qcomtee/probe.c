@@ -1114,6 +1114,211 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
 	return ret;
 }
 
+/*
+ * Keymaster experiment (mode 5, F0784): the stock KeyMint service configures the TA in its constructor, before
+ * the fingerprint HAL exists: KeymasterHalDevice::configure() sends SET_VERSION 0x3121 with CBOR {11: 300}
+ * and then CONFIGURE 0x2116 with CBOR {22: count, tag: value ...} for OS version/patch level, vendor patch
+ * level and boot patch level (libqtikeymint.so configure 0x33390, keymint_set_version 0x3327c; tags read by
+ * the TA's CONFIGURE handler 0x38400). Mode 5 first finds the argument shape the keymaster app accepts for
+ * GET_VERSION 0x200, then sends that HAL sequence and the fingerprint HAL's {0x205, 2} again.
+ *
+ * The four IB words are the QSEECom send_cmd argument block; the stock library writes
+ * {request length, 0, 0, 0} and a 4-byte app-id flag (0/1) in the offsets slot, while this kernel probe has
+ * so far written the buffer length and 4. Each shape is tried and every header/status word is logged, so
+ * the boot itself says which one the TA parses.
+ */
+#define FP_KM5_GET_VERSION	0x200
+#define FP_KM5_SET_VERSION	0x3121
+#define FP_KM5_CONFIGURE	0x2116
+#define FP_KM5_SHAPES		5
+
+struct fp_km_shape {
+	const char *name;
+	u32 ib0[4];
+	u32 flag;
+	bool ptr;
+};
+
+static const struct fp_km_shape fp_km_shapes[FP_KM5_SHAPES] = {
+	{ "len+4",  { FP_KM_CMD_LEN, 0, 0, 0 }, 4, false },	/* F0783's shape */
+	{ "len+1",  { FP_KM_CMD_LEN, 0, 0, 0 }, 1, false },
+	{ "len+8",  { FP_KM_CMD_LEN, 0, 0, 0 }, 8, false },
+	{ "ptr+1",  { 0, 0, 0, 0 }, 1, true },
+	{ "ptr+4",  { 0, 0, 0, 0 }, 4, true },
+};
+
+/*
+ * One keymaster send with an arbitrary 4096-byte shared buffer: @payload starts with the command word and is
+ * @len bytes. Every candidate status word is printed: rsp_out[0] (F0783 read this), req_out[0x10] (the FP
+ * send's status offset) and the three words at the aligned response area in the shared buffer.
+ */
+static int fp_km5_send(struct qcomtee *qc, struct qcomtee_object *app,
+		       const char *tag, const struct fp_km_shape *shape,
+		       const u8 *payload, u32 len, u8 *out, u32 out_len)
+{
+	struct qcomtee_object_invoke_ctx *oic;
+	struct qcomtee_object *mem;
+	struct tee_shm *shm;
+	u8 req[64] = { 0 }, rsp[64] = { 0 }, req_out[64] = { 0 }, rsp_out[64] = { 0 };
+	u32 offsets[4] = { 0, 0, 0, 0 };
+	struct qcomtee_arg u[11] = { 0 };
+	u32 is64 = 1, alen = ALIGN(len, 4);
+	u8 *buf;
+	int ret, result = 0, i;
+
+	shm = tee_shm_alloc_kernel_buf(qc->ctx, FP_KM_SB_LEN);
+	if (IS_ERR(shm))
+		return PTR_ERR(shm);
+	buf = tee_shm_get_va(shm, 0);
+	if (IS_ERR(buf)) {
+		tee_shm_free(shm);
+		return PTR_ERR(buf);
+	}
+	memset(buf, 0, FP_KM_SB_LEN);
+	memcpy(buf, payload, len);
+
+	memcpy(req, shape->ib0, sizeof(req));
+	if (shape->ptr) {
+		/* The stock library's block: request buffer, length, response buffer, response space. */
+		fp_wr32(req + 0x0, (u32)(uintptr_t)buf);
+		fp_wr32(req + 0x8, len);
+		fp_wr32(req + 0x10, (u32)(uintptr_t)(buf + alen));
+		fp_wr32(req + 0x18, FP_KM_SB_LEN - alen);
+	}
+	if (!shape->ptr)
+		fp_wr32(req, len);
+	offsets[0] = shape->flag;
+
+	ret = qcomtee_memobj_kernel_buf(&mem, shm);
+	if (ret) {
+		tee_shm_free(shm);
+		return ret;
+	}
+	qcomtee_object_get(mem);
+	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
+	if (!oic) {
+		qcomtee_object_put(mem);
+		qcomtee_object_put(mem);
+		return -ENOMEM;
+	}
+	for (i = 0; i < 4; i++)
+		u[i].type = QCOMTEE_ARG_TYPE_IB;
+	u[0].b.addr = req;
+	u[0].b.size = sizeof(req);
+	u[1].b.addr = rsp;
+	u[1].b.size = sizeof(rsp);
+	u[2].b.addr = offsets;
+	u[2].b.size = sizeof(offsets);
+	u[3].b.addr = &is64;
+	u[3].b.size = sizeof(is64);
+	u[4].type = QCOMTEE_ARG_TYPE_OB;
+	u[4].b.addr = req_out;
+	u[4].b.size = sizeof(req_out);
+	u[5].type = QCOMTEE_ARG_TYPE_OB;
+	u[5].b.addr = rsp_out;
+	u[5].b.size = sizeof(rsp_out);
+	for (i = 6; i < 10; i++) {
+		u[i].type = QCOMTEE_ARG_TYPE_IO;
+		u[i].o = NULL_QCOMTEE_OBJECT;
+	}
+	u[6].o = mem;
+
+	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u, &result);
+	pr_info("fp-stage3g: km5 %s shape %s len %u ret=%d result=%d rsp0=%d req10=%d at+%u=%d/%d/%d\n",
+		tag, shape->name, len, ret, result, (int)fp_rd32(rsp_out),
+		(int)fp_rd32(req_out + 0x10), alen, (int)fp_rd32(buf + alen),
+		(int)fp_rd32(buf + alen + 4), (int)fp_rd32(buf + alen + 8));
+	pr_info("fp-stage3g: km5 %s rsp_hdr %*phN\n", tag, 32, rsp_out);
+	pr_info("fp-stage3g: km5 %s req_hdr %*phN\n", tag, 32, req_out);
+	pr_info("fp-stage3g: km5 %s buf %*phN\n", tag, 16, buf);
+	if (out && out_len)
+		memcpy(out, buf, min_t(u32, out_len, FP_KM_SB_LEN));
+
+	qcomtee_object_put(mem);
+	kfree(oic);
+	return ret;
+}
+
+/* CBOR the stock HAL sends: SET_VERSION {11: 300}. */
+static const u8 fp_km_cbor_set_version[] = { 0xa1, 0x0b, 0x19, 0x01, 0x2c };
+
+/*
+ * CONFIGURE map the stock service builds from ro.build.version.release (14 -> 140000),
+ * ro.build.version.security_patch (202406) and the boot patch level (3): {22: 4, 0x300002c1: os_version,
+ * 0x300002c2: os_patchlevel, 0x300002cd: vendor_patchlevel, 0x30003a99: boot_patchlevel}.
+ */
+static const u8 fp_km_cbor_configure[] = {
+	0xa5, 0x16, 0x04,
+	0x1a, 0x30, 0x00, 0x02, 0xc1, 0x1a, 0x00, 0x02, 0x22, 0xe0,
+	0x1a, 0x30, 0x00, 0x02, 0xc2, 0x1a, 0x00, 0x03, 0x16, 0xa6,
+	0x1a, 0x30, 0x00, 0x02, 0xcd, 0x1a, 0x00, 0x03, 0x16, 0xa6,
+	0x1a, 0x30, 0x00, 0x3a, 0x99, 0x03,
+};
+
+static int fp_km5_run(struct qcomtee *qc)
+{
+	struct qcomtee_object *app = NULL_QCOMTEE_OBJECT;
+	u8 *payload;
+	int ret, i;
+
+	ret = fp_start_app(qc, FP_KM_NAME, &app);
+	if (ret) {
+		pr_err("fp-stage3g: km5 start \"%s\" failed (%d)\n", FP_KM_NAME, ret);
+		return ret;
+	}
+	pr_info("fp-stage3g: km5 started \"%s\" object=%#lx\n", FP_KM_NAME,
+		app->info.qtee_id);
+
+	payload = kzalloc(FP_KM_SB_LEN, GFP_KERNEL);
+	if (!payload) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	/* 1. Which shape does GET_VERSION 0x200 answer? */
+	for (i = 0; i < FP_KM5_SHAPES; i++) {
+		memset(payload, 0, FP_KM_SB_LEN);
+		fp_wr32(payload, FP_KM5_GET_VERSION);
+		fp_km5_send(qc, app, "GET_VERSION", &fp_km_shapes[i], payload, 4,
+			    NULL, 0);
+	}
+
+	/* 2. The fingerprint HAL's own command before any config, in F0783's shape. */
+	memset(payload, 0, FP_KM_SB_LEN);
+	fp_wr32(payload, FP_KM_CMD);
+	fp_wr32(payload + 4, FP_KM_ARG);
+	fp_km5_send(qc, app, "GET_AUTH_TOKEN_KEY before", &fp_km_shapes[0],
+		    payload, 8, NULL, 0);
+
+	/* 3. The stock service's constructor sequence, then 0x205 again, per shape. */
+	for (i = 0; i < FP_KM5_SHAPES; i++) {
+		memset(payload, 0, FP_KM_SB_LEN);
+		fp_wr32(payload, FP_KM5_SET_VERSION);
+		memcpy(payload + 4, fp_km_cbor_set_version,
+		       sizeof(fp_km_cbor_set_version));
+		fp_km5_send(qc, app, "SET_VERSION", &fp_km_shapes[i], payload,
+			    4 + sizeof(fp_km_cbor_set_version), NULL, 0);
+
+		memset(payload, 0, FP_KM_SB_LEN);
+		fp_wr32(payload, FP_KM5_CONFIGURE);
+		memcpy(payload + 4, fp_km_cbor_configure,
+		       sizeof(fp_km_cbor_configure));
+		fp_km5_send(qc, app, "CONFIGURE", &fp_km_shapes[i], payload,
+			    4 + sizeof(fp_km_cbor_configure), NULL, 0);
+
+		memset(payload, 0, FP_KM_SB_LEN);
+		fp_wr32(payload, FP_KM_CMD);
+		fp_wr32(payload + 4, FP_KM_ARG);
+		fp_km5_send(qc, app, "GET_AUTH_TOKEN_KEY after", &fp_km_shapes[i],
+			    payload, 8, NULL, 0);
+	}
+
+out:
+	kfree(payload);
+	qcomtee_object_put(app);
+	return ret;
+}
+
 struct fp_token {
 	u8 key[FP_HMACKEY_LEN];
 	u64 challenge;
@@ -1590,6 +1795,10 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	}
 	fp_attempted = true;
 
+	/* Mode 5 is the keymaster-only experiment: no sensor power, no uff_spi/uff_jv load. */
+	if (mode == 5)
+		goto km5;
+
 	ret = fp_sensor_power_on();
 	if (ret) {
 		pr_err("fp-stage3g: sensor not powered; no TZ call made\n");
@@ -1751,6 +1960,11 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test);
 	 * 4 = H1+H2: keymaster64 cmd 0x205, then 2020 with that response and 2006, then one 2007 (H3).
 	 */
+km5:
+	if (mode == 5) {
+		ret = fp_km5_run(qc);
+		goto out;
+	}
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_key))
 			have_km = true;
@@ -1790,7 +2004,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '4')
+	if (buf[0] >= '1' && buf[0] <= '5')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
