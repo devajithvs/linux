@@ -1931,8 +1931,13 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app)
 				 c ? "ENROLL(2006) empty-key HMAC" : "ENROLL(2006) zero HMAC",
 				 FP_CMD_ENROLL, FP_CMD_ENROLL_LEN, FP_EXTRA_LEN,
 				 true, fp_fill_enrol, &token, reply, sizeof(reply));
-		if (ret)
-			return ret;
+		if (ret) {
+			/* A negative TA result is not a token status; the next candidate still runs so
+			 * this boot answers both shapes even when the TA's reply is not 108. */
+			pr_err("fp-stage3g: H9 2006 candidate %d did not complete; its invoke result is in the line above\n",
+			       c);
+			continue;
+		}
 		status = (int)fp_rd32(reply + FP_QUERY_RESULT);
 		pr_info("fp-stage3g: H9 2006 candidate %d (%s) challenge %#llx status %d\n",
 			c, c ? "HMAC-SHA256(\"\", token[0..37))" : "32 zero bytes",
@@ -2383,8 +2388,9 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * Trigger mode: 1 = F0778's zero-token session; 2 = the token order (2005, 2020, 2006) and stop;
 	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test);
 	 * 4 = H1+H2: keymaster64 cmd 0x205, then 2020 with that response and 2006, then one 2007 (H3).
-	 * 6 = H9 (F0788): the stock start and 2005, no 2020, 2006 with 32 zero bytes, then only on 108
-	 *     HMAC-SHA256("", token[0..37)), then one 2007 if 2006 answered 0.
+	 * 6 = H9 (F0788): the stock start and 2005, no 2020, 2006 with 32 zero bytes, then a fresh
+	 *     2005 and HMAC-SHA256("", token[0..37)) whatever the first answered, then one 2007 if
+	 *     either 2006 answered 0.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
