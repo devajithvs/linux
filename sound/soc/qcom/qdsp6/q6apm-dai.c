@@ -7,6 +7,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/idr.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <linux/spinlock.h>
@@ -16,6 +17,8 @@
 #include <linux/dma-mapping.h>
 #include <sound/pcm_params.h>
 #include "q6apm.h"
+#include "voice_open_blob.h"
+#include "voice_vcpm_blob.h"
 
 #define DRV_NAME "q6apm-dai"
 #define POS_BUFFER_BYTES	4096
@@ -35,6 +38,48 @@
 #define COMPR_PLAYBACK_MIN_FRAGMENT_SIZE (8 * 1024)
 #define COMPR_PLAYBACK_MIN_NUM_FRAGMENTS (4)
 #define SID_MASK_DEFAULT	0xF
+
+/*
+ * Hostless voice front ends (F0780 section 3).  The two PCMs the topology
+ * describes as VOICEMMODE1p/c have these DAI ids; their graph data is the
+ * stock ODM RX open payload, sent out of band from shared memory because the
+ * tplg graph builder cannot express the stock container properties and data
+ * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give the graph its
+ * identity and memory-map plumbing; playback prepare opens the RX graph only
+ * (the TX graph is the deferred second graph, F0725).
+ */
+#define VOICE_DAI_ID_PLAYBACK	20
+#define VOICE_DAI_ID_CAPTURE	21
+#define VOICE_MAP_SIZE		65536
+#define VOICE_VCPM_OFF		8192
+#define VOICE_CFG_OFF		32768
+#define VCPM_MODULE_INSTANCE_ID	4
+#define VCPM_PARAM_ID_VSID	0x080011bc
+#define VOICEMMODE1		0x11c05000
+#define PARAM_ID_I2S_INTF_CFG	0x08001019
+#define PARAM_ID_HW_EP_MF_CFG	0x08001017
+#define PARAM_ID_HW_EP_FRAME_SIZE_FACTOR	0x08001018
+#define MODULE_IID_I2S_SINK	0x4023
+
+static const u32 voice_rx_sg[] = {
+	0xb000016a, 0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
+};
+
+struct q6apm_voice_mgmt {
+	struct apm_module_param_data param_data;
+	u32 num_sub_graphs;
+	u32 sub_graph_id_list[];
+} __packed;
+
+#define VOICE_MGMT_PSIZE(p, n)	ALIGN(struct_size(p, sub_graph_id_list, n), 8)
+
+struct q6apm_voice {
+	void *buf;
+	dma_addr_t phys;
+	dma_addr_t addr;
+	u32 handle;
+	bool open;
+};
 
 static const struct snd_compr_codec_caps q6apm_compr_caps = {
 	.num_descriptors = 1,
@@ -81,6 +126,8 @@ struct q6apm_dai_rtd {
 	struct q6apm_graph *graph;
 	spinlock_t lock;
 	bool notify_on_drain;
+	bool voice;
+	struct q6apm_voice vg;
 };
 
 struct q6apm_dai_data {
@@ -212,19 +259,269 @@ static void event_handler_compr(uint32_t opcode, uint32_t token,
 	}
 }
 
+static bool q6apm_dai_is_voice(int graph_id)
+{
+	return graph_id == VOICE_DAI_ID_PLAYBACK ||
+	       graph_id == VOICE_DAI_ID_CAPTURE;
+}
+
+static int q6apm_voice_oob_send(struct q6apm *apm, struct device *dev,
+				u32 opcode, dma_addr_t addr, u32 handle, u32 size)
+{
+	struct apm_cmd_header *hdr;
+	struct gpr_pkt *pkt;
+	int ret;
+
+	pkt = audioreach_alloc_apm_cmd_pkt(0, opcode, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	hdr = (void *)pkt + GPR_HDR_SIZE;
+	hdr->payload_address_lsw = lower_32_bits(addr);
+	hdr->payload_address_msw = upper_32_bits(addr);
+	hdr->mem_map_handle = handle;
+	hdr->payload_size = size;
+
+	ret = q6apm_send_cmd_sync(apm, pkt, 0);
+	kfree(pkt);
+	dev_info(dev, "voice: opcode %#x size %u status %d\n", opcode, size, ret);
+	return ret;
+}
+
+static int q6apm_voice_mgmt(struct q6apm *apm, struct device *dev, u32 opcode,
+			    const u32 *sgs, int n)
+{
+	struct q6apm_voice_mgmt *cmd;
+	int psize = VOICE_MGMT_PSIZE(cmd, n);
+	struct gpr_pkt *pkt;
+	int ret;
+
+	pkt = audioreach_alloc_apm_cmd_pkt(psize, opcode, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	cmd = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	cmd->param_data.module_instance_id = APM_MODULE_INSTANCE_ID;
+	cmd->param_data.param_id = APM_PARAM_ID_SUB_GRAPH_LIST;
+	cmd->param_data.param_size = psize - APM_MODULE_PARAM_DATA_SIZE;
+	cmd->num_sub_graphs = n;
+	memcpy(cmd->sub_graph_id_list, sgs, n * sizeof(u32));
+
+	ret = q6apm_send_cmd_sync(apm, pkt, 0);
+	kfree(pkt);
+	dev_info(dev, "voice: opcode %#x sub-graphs %d status %d\n", opcode, n, ret);
+	return ret;
+}
+
+static int q6apm_voice_vcpm_vsid(struct q6apm *apm, struct device *dev,
+				 struct q6apm_voice *vg)
+{
+	u32 *w = (u32 *)((u8 *)vg->buf + VOICE_CFG_OFF);
+
+	w[0] = VCPM_MODULE_INSTANCE_ID;
+	w[1] = VCPM_PARAM_ID_VSID;
+	w[2] = 4;
+	w[3] = 0;
+	w[4] = VOICEMMODE1;
+	w[5] = 0;
+
+	return q6apm_voice_oob_send(apm, dev, APM_CMD_SET_CFG,
+				    vg->addr + VOICE_CFG_OFF, vg->handle, 24);
+}
+
+static int q6apm_voice_i2s_param(struct q6apm *apm, struct device *dev,
+				 struct q6apm_voice *vg, u32 pid,
+				 const u32 *val, u32 nwords)
+{
+	u32 psize = nwords * sizeof(u32);
+	u32 total = ALIGN(APM_MODULE_PARAM_DATA_SIZE + psize, 8);
+	u8 *base = (u8 *)vg->buf + VOICE_CFG_OFF;
+	u32 *w = (u32 *)base;
+
+	w[0] = MODULE_IID_I2S_SINK;
+	w[1] = pid;
+	w[2] = psize;
+	w[3] = 0;
+	memcpy(&w[4], val, psize);
+	memset(base + APM_MODULE_PARAM_DATA_SIZE + psize, 0,
+	       total - APM_MODULE_PARAM_DATA_SIZE - psize);
+
+	return q6apm_voice_oob_send(apm, dev, APM_CMD_SET_CFG,
+				    vg->addr + VOICE_CFG_OFF, vg->handle, total);
+}
+
+static int q6apm_voice_start(struct snd_soc_component *component,
+			     struct snd_pcm_substream *substream, int graph_id)
+{
+	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+	const u32 hw_ep_mf[3] = { 48000, (2 << 16) | 32, 1 };
+	const u32 fs_factor[1] = { 1 };
+	struct q6apm_dai_data *pdata;
+	struct audioreach_graph_info *info;
+	struct device *dev = component->dev;
+	struct q6apm_dai_rtd *prtd = substream->runtime->private_data;
+	struct q6apm_voice *vg = &prtd->vg;
+	struct q6apm *apm;
+	size_t off;
+	int i, ret;
+
+	if (vg->buf)
+		return 0;
+
+	pdata = snd_soc_component_get_drvdata(component);
+	apm = dev_get_drvdata(dev->parent);
+	if (!pdata || !apm)
+		return -EINVAL;
+
+	vg->buf = dma_alloc_coherent(dev, VOICE_MAP_SIZE, &vg->phys, GFP_KERNEL);
+	if (!vg->buf)
+		return -ENOMEM;
+
+	vg->addr = vg->phys;
+	if (pdata->sid >= 0)
+		vg->addr |= (dma_addr_t)pdata->sid << 32;
+
+	memcpy(vg->buf, vg_open_spf, VG_OPEN_LEN);
+
+	ret = q6apm_map_memory_fixed_region(dev, graph_id, vg->addr, VOICE_MAP_SIZE);
+	if (ret)
+		goto err_free;
+
+	info = idr_find(&apm->graph_info_idr, graph_id);
+	if (!info) {
+		ret = -ENODEV;
+		goto err_unmap;
+	}
+	vg->handle = info->mem_map_handle;
+	dev_info(dev, "voice: map handle %#x addr %pad\n", vg->handle, &vg->addr);
+
+	ret = q6apm_voice_oob_send(apm, dev, APM_CMD_GRAPH_OPEN, vg->addr,
+				   vg->handle, VG_OPEN_LEN);
+	if (ret)
+		goto err_unmap;
+	vg->open = true;
+
+	ret = q6apm_voice_vcpm_vsid(apm, dev, vg);
+	if (ret)
+		goto err_close;
+
+	off = VOICE_VCPM_OFF;
+	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+		memcpy((u8 *)vg->buf + off, vg_vcpm_sg[i].data, vg_vcpm_sg[i].len);
+		ret = q6apm_voice_oob_send(apm, dev, APM_CMD_REGISTER_CFG,
+					   vg->addr + off, vg->handle,
+					   vg_vcpm_sg[i].len);
+		if (ret)
+			goto err_close;
+		off += vg_vcpm_sg[i].len;
+	}
+
+	ret = q6apm_voice_i2s_param(apm, dev, vg, PARAM_ID_I2S_INTF_CFG,
+				    i2s_cfg, ARRAY_SIZE(i2s_cfg));
+	if (ret)
+		goto err_close;
+	ret = q6apm_voice_i2s_param(apm, dev, vg, PARAM_ID_HW_EP_MF_CFG,
+				    hw_ep_mf, ARRAY_SIZE(hw_ep_mf));
+	if (ret)
+		goto err_close;
+	ret = q6apm_voice_i2s_param(apm, dev, vg, PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
+				    fs_factor, ARRAY_SIZE(fs_factor));
+	if (ret)
+		goto err_close;
+
+	ret = q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_PREPARE,
+			       voice_rx_sg, ARRAY_SIZE(voice_rx_sg));
+	if (ret)
+		goto err_close;
+	ret = q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_START,
+			       voice_rx_sg, ARRAY_SIZE(voice_rx_sg));
+	if (ret)
+		goto err_close;
+
+	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
+	return 0;
+
+err_close:
+	q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_STOP, voice_rx_sg,
+			 ARRAY_SIZE(voice_rx_sg));
+	off = VOICE_VCPM_OFF;
+	for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+		q6apm_voice_oob_send(apm, dev, APM_CMD_DEREGISTER_CFG,
+				     vg->addr + off, vg->handle,
+				     vg_vcpm_sg[i].len);
+		off += vg_vcpm_sg[i].len;
+	}
+	q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_CLOSE, voice_rx_sg,
+			 ARRAY_SIZE(voice_rx_sg));
+	vg->open = false;
+err_unmap:
+	q6apm_unmap_memory_fixed_region(dev, graph_id);
+err_free:
+	dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
+	vg->buf = NULL;
+	return ret;
+}
+
+static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_id,
+				struct q6apm_voice *vg)
+{
+	struct device *dev = component->dev;
+	struct q6apm *apm = dev_get_drvdata(dev->parent);
+	size_t off;
+	int i;
+
+	if (vg->open) {
+		q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_STOP, voice_rx_sg,
+				 ARRAY_SIZE(voice_rx_sg));
+		off = VOICE_VCPM_OFF;
+		for (i = 0; i < VG_VCPM_NUM_SG; i++) {
+			q6apm_voice_oob_send(apm, dev, APM_CMD_DEREGISTER_CFG,
+					     vg->addr + off, vg->handle,
+					     vg_vcpm_sg[i].len);
+			off += vg_vcpm_sg[i].len;
+		}
+		q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_CLOSE, voice_rx_sg,
+				 ARRAY_SIZE(voice_rx_sg));
+		vg->open = false;
+	}
+
+	if (vg->buf) {
+		q6apm_unmap_memory_fixed_region(dev, graph_id);
+		dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
+		vg->buf = NULL;
+	}
+}
+
 static int q6apm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+	struct snd_soc_pcm_runtime *soc_prtd;
 	struct audioreach_module_config cfg;
+	struct snd_soc_dai *cpu_dai;
 	struct device *dev = component->dev;
 	struct q6apm_dai_data *pdata;
-	int ret;
+	int graph_id, ret;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
 		return -EINVAL;
+
+	if (prtd && prtd->voice) {
+		soc_prtd = snd_soc_substream_to_rtd(substream);
+		cpu_dai = snd_soc_rtd_to_cpu(soc_prtd, 0);
+		graph_id = cpu_dai->driver->id;
+		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+			prtd->state = Q6APM_STREAM_RUNNING;
+			return 0;
+		}
+		ret = q6apm_voice_start(component, substream, graph_id);
+		if (ret)
+			return ret;
+		prtd->state = Q6APM_STREAM_RUNNING;
+		return 0;
+	}
 
 	if (!prtd || !prtd->graph) {
 		dev_err(dev, "%s: private data null or audio client freed\n", __func__);
@@ -343,6 +640,9 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	int ret = 0;
 
+	if (prtd->voice)
+		return 0;
+
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -390,11 +690,18 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 
 	spin_lock_init(&prtd->lock);
 	prtd->substream = substream;
-	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id, substream->stream);
-	if (IS_ERR(prtd->graph)) {
-		dev_err(dev, "%s: Could not allocate memory\n", __func__);
-		ret = PTR_ERR(prtd->graph);
-		goto err;
+	prtd->voice = q6apm_dai_is_voice(graph_id);
+	if (prtd->voice) {
+		dev_info(dev, "voice: FE %s id %d opened\n",
+			 cpu_dai->name, graph_id);
+	} else {
+		prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id,
+					       substream->stream);
+		if (IS_ERR(prtd->graph)) {
+			dev_err(dev, "%s: Could not allocate memory\n", __func__);
+			ret = PTR_ERR(prtd->graph);
+			goto err;
+		}
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -438,7 +745,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	else
 		prtd->phys = substream->dma_buffer.addr | (pdata->sid << 32);
 
-	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+	if (!prtd->voice && q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
 		void *pos_buffer;
 
 		prtd->pos_phys = prtd->phys + BUFFER_BYTES_MAX;
@@ -458,6 +765,18 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+
+	if (prtd->voice) {
+		struct snd_soc_pcm_runtime *soc_prtd =
+			snd_soc_substream_to_rtd(substream);
+		struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(soc_prtd, 0);
+
+		q6apm_voice_cleanup(component, cpu_dai->driver->id, &prtd->vg);
+		prtd->graph = NULL;
+		kfree(prtd);
+		runtime->private_data = NULL;
+		return 0;
+	}
 
 	if (prtd->state) {
 		/* only stop graph that is started */
@@ -479,6 +798,9 @@ static snd_pcm_uframes_t q6apm_dai_pointer(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	snd_pcm_uframes_t ptr;
+
+	if (prtd->voice)
+		return 0;
 
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
 		int retries = 10;
@@ -595,6 +917,13 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 	else  if (pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream)
 		substream = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
 
+	/* The voice FE's graph lives in its own coherent map, not in this PCM buffer. */
+	if (q6apm_dai_is_voice(graph_id)) {
+		if (!substream)
+			return 0;
+		return snd_pcm_set_fixed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV,
+						    component->dev, size);
+	}
 
 	if (substream) {
 		is_push_pull = q6apm_is_graph_in_push_pull_mode_from_id(component->dev,
