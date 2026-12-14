@@ -1665,6 +1665,66 @@ static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
 }
 
 /*
+ * H19: the stock per-touch enrolment cycle, 2007 ENROLL_DOWN, 2004 CAPTURE_IMG, 2003 GET_FEATURE,
+ * 2008 ENROLL_IMAGE and then 2022 GET_DCSINFO / 2102 ENROLL_FINISH, 20 times at the stock HAL's ~2 s
+ * cadence, and one final ENUMERATE for a saved template. 2004/2003/2008 dump their request, reply and
+ * the TA's own log lines from the 61,440-byte extra, so a touch that answers 0 still names the TA
+ * function it ran. The loop runs with or without an accepted 2006: mode 3 asks what the capture path
+ * does without one, mode 8 asks what it does after the no-2020 token.
+ */
+static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app)
+{
+	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
+	int i, ret, status;
+
+	/* One cycle per touch; a still finger yields no progress and each line says so. */
+	for (i = 0; i < 20; i++) {
+		int s2007, s2004, s2003, s2008;
+
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "ENROLL_DOWN(2007)", FP_CMD_ENROLL_DOWN,
+				 FP_CMD_ENROLL_DOWN_LEN, FP_EXTRA_LEN, false,
+				 NULL, NULL, reply, sizeof(reply));
+		s2007 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "CAPTURE_IMG(2004)", FP_CMD_CAPTURE_IMG,
+				 FP_CMD_CAPTURE_IMG_LEN, FP_EXTRA_LEN, true,
+				 NULL, NULL, reply, sizeof(reply));
+		s2004 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "GET_FEATURE(2003)", FP_CMD_GET_FEATURE,
+				 FP_CMD_GET_FEATURE_LEN, FP_EXTRA_LEN, true,
+				 NULL, NULL, reply, sizeof(reply));
+		s2003 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "ENROLL_IMAGE(2008)", FP_CMD_ENROLL_IMAGE,
+				 FP_CMD_ENROLL_IMAGE_LEN, FP_EXTRA_LEN, true,
+				 NULL, NULL, reply, sizeof(reply));
+		s2008 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		fp_request(qc, app, "GET_DCSINFO(2022)", FP_CMD_GET_DCSINFO,
+			   FP_CMD_GET_DCSINFO_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+			   reply, sizeof(reply));
+		fp_request(qc, app, "ENROLL_FINISH(2102)", FP_CMD_ENROLL_FINISH,
+			   FP_CMD_ENROLL_FINISH_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+			   reply, sizeof(reply));
+		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
+			i + 1, s2007, s2004, s2003, s2008);
+		msleep(2000); /* ~2 s per touch: a person can lift and re-place the finger */
+	}
+
+	/* A saved template shows as a non-empty enumeration after the loop. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "ENUMERATE(2018) after", FP_CMD_ENUMERATE,
+			 FP_CMD_ENUMERATE_LEN, FP_EXTRA_LEN, true, NULL, NULL,
+			 reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: ENUMERATE after the loop status %d count=%u id0=%u\n",
+		status, fp_rd32(reply + 0x80), fp_rd32(reply + 0x84));
+
+	return 0;
+}
+
+/*
  * The stock 2006 order: 2002, 2022/2011/2018, 2005 (returns the challenge), 2020 (the HMAC key), 2006 (the
  * token). @enrol_after runs the stock 2007/2004/2003/2008/2022/2102 per-touch cycle 20 times and then one
  * ENUMERATE, which is the morning's finger test; without it the boot stops after 2006 (no finger needed).
@@ -1852,51 +1912,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	 * capture, which is the evidence the morning test is for.
 	 */
 
-	/* The stock per-touch cycle, up to 20 touches; a still finger yields no progress and the loop says so. */
-	for (i = 0; i < 20; i++) {
-		int s2007, s2004, s2003, s2008;
-
-		memset(reply, 0, sizeof(reply));
-		ret = fp_request(qc, app, "ENROLL_DOWN(2007)", FP_CMD_ENROLL_DOWN,
-				 FP_CMD_ENROLL_DOWN_LEN, FP_EXTRA_LEN, false,
-				 NULL, NULL, reply, sizeof(reply));
-		s2007 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-		memset(reply, 0, sizeof(reply));
-		ret = fp_request(qc, app, "CAPTURE_IMG(2004)", FP_CMD_CAPTURE_IMG,
-				 FP_CMD_CAPTURE_IMG_LEN, FP_EXTRA_LEN, false,
-				 NULL, NULL, reply, sizeof(reply));
-		s2004 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-		memset(reply, 0, sizeof(reply));
-		ret = fp_request(qc, app, "GET_FEATURE(2003)", FP_CMD_GET_FEATURE,
-				 FP_CMD_GET_FEATURE_LEN, FP_EXTRA_LEN, false,
-				 NULL, NULL, reply, sizeof(reply));
-		s2003 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-		memset(reply, 0, sizeof(reply));
-		ret = fp_request(qc, app, "ENROLL_IMAGE(2008)", FP_CMD_ENROLL_IMAGE,
-				 FP_CMD_ENROLL_IMAGE_LEN, FP_EXTRA_LEN, true,
-				 NULL, NULL, reply, sizeof(reply));
-		s2008 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-		fp_request(qc, app, "GET_DCSINFO(2022)", FP_CMD_GET_DCSINFO,
-			   FP_CMD_GET_DCSINFO_LEN, FP_EXTRA_LEN, false, NULL, NULL,
-			   reply, sizeof(reply));
-		fp_request(qc, app, "ENROLL_FINISH(2102)", FP_CMD_ENROLL_FINISH,
-			   FP_CMD_ENROLL_FINISH_LEN, FP_EXTRA_LEN, false, NULL, NULL,
-			   reply, sizeof(reply));
-		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
-			i + 1, s2007, s2004, s2003, s2008);
-		msleep(2000); /* ~2 s per touch: a person can lift and re-place the finger */
-	}
-
-	/* A saved template shows as a non-empty enumeration after the loop. */
-	memset(reply, 0, sizeof(reply));
-	ret = fp_request(qc, app, "ENUMERATE(2018) after", FP_CMD_ENUMERATE,
-			 FP_CMD_ENUMERATE_LEN, FP_EXTRA_LEN, true, NULL, NULL,
-			 reply, sizeof(reply));
-	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-	pr_info("fp-stage3g: ENUMERATE after the loop status %d count=%u id0=%u\n",
-		status, fp_rd32(reply + 0x80), fp_rd32(reply + 0x84));
-
-	return 0;
+	return fp_enrol_cycle(qc, app);
 }
 
 /*
@@ -1910,9 +1926,13 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
  * H13 (F0792): empty_key_retry = false sends exactly one 2005 and the 32-zero-byte 2006 (mode 7, which
  * also skips the 62-key 2101 replay in the caller) so the no-2101 boot differs from mode 6 in one
  * variable. Mode 6 keeps both candidates.
+ *
+ * H19 (F0799): @enrol_after runs the same accepted no-2020 session and then the stock 2007/2004/2003/2008
+ * per-touch cycle (mode 8) instead of the single no-finger 2007, so the loop's first 2007 is the one that
+ * follows 2006 exactly as the HAL sends it.
  */
 static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
-			     bool empty_key_retry)
+			     bool empty_key_retry, bool enrol_after)
 {
 	static const struct {
 		u32 cmd, len;
@@ -2002,6 +2022,10 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
 		pr_err("fp-stage3g: H9 no 2020 token accepted; 108 is the HMAC check\n");
 		return -EIO;
 	}
+
+	/* H19: mode 8 goes straight into the stock cycle; its first 2007 is the one after 2006. */
+	if (enrol_after)
+		return fp_enrol_cycle(qc, app);
 
 	/* H9: 2006 answered 0, so run one 2007 without a finger in the same boot. */
 	memset(reply, 0, sizeof(reply));
@@ -2544,6 +2568,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 *     2005 and HMAC-SHA256("", token[0..37)) whatever the first answered, then one 2007 if
 	 *     either 2006 answered 0.
 	 * 7 = H13 (F0792): mode 6's session with no 62-key 2101 replay and one zero-HMAC 2006 only.
+	 * 8 = H19 (F0799): mode 6's exact setup and session, then the stock 2007/2004/2003/2008 cycle
+	 *     20 times with 2004/2003/2008 logging their TA extra, then 2022/2102 and one ENUMERATE.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
@@ -2552,13 +2578,14 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
 	if (mode == 2 || mode == 3 || mode == 4 || mode == 5 || mode == 6 ||
-	    mode == 7) {
+	    mode == 7 || mode == 8) {
 		if (mode == 5 && have_km) {
 			ret = fp_session_token(qc, jv_app, false, km_keys[0],
 					       have_shared ? km_shared : NULL);
 			pr_info("fp-stage3g: token session mode 5 -> %d\n", ret);
-		} else if (mode == 6 || mode == 7) {
-			ret = fp_session_no2020(qc, jv_app, mode == 6);
+		} else if (mode == 6 || mode == 7 || mode == 8) {
+			ret = fp_session_no2020(qc, jv_app,
+						mode == 6 || mode == 8, mode == 8);
 			pr_info("fp-stage3g: token session mode %d -> %d\n",
 				mode, ret);
 		} else {
@@ -2597,7 +2624,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '7')
+	if (buf[0] >= '1' && buf[0] <= '8')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
