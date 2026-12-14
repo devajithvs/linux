@@ -1125,7 +1125,8 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
  *     0x72ac  TimedRetryForwarder_new(5000, 30, env, &fwd)
  *     0x7304  invoke(fwd, op 0, IB {u32 0x97}, OO)               "IClientEnv_open failed with err: %d"
  *     0x747c  invoke(client, op 0, IB {"keymaster64", 11}, OO)   "IAppClient_getAppObject failed"
- *     0x748c  the returned {fn, ctx} becomes KeymasterUtils+0x20, the object every send uses
+ *     0x74f0  invoke(name_obj, op 0, IB {u32 0x96}, OO)          "IOpener_open failed with error %d"
+ *     0x7508  the {fn, ctx} from IOpener_open becomes KeymasterUtils+0x20, every send's object
  *     0x75a0  invoke(app, op 0, IB {buf, 4} = {0x200}, OB {buf+4, 0x9ffc})                    GET_VERSION
  *   sendCmd 0x7a28 / send_cmd 0x7b6c:
  *     IB {buf, len}, OB {buf + ALIGN(len, 4), 0xa000 - ALIGN(len, 4)}, where buf[0] is the command word;
@@ -1136,6 +1137,7 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
  * service and answered -40 to all five shapes in F0784; this mode reproduces the stock client instead.
  */
 #define FP_IAPPCLIENT_UID	0x97
+#define FP_KM5_OPENER_UID	0x96
 #define FP_KM5_BUF_LEN		0xa000
 #define FP_KM5_GET_VERSION	0x200
 #define FP_KM5_SET_VERSION	0x3121
@@ -1250,10 +1252,10 @@ static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
 		      bool *have_key)
 {
 	struct qcomtee_object_invoke_ctx *oic;
-	struct qcomtee_object *env, *client, *app;
+	struct qcomtee_object *env, *client, *name_obj, *app;
 	const char *name = FP_KM_NAME;
 	u8 payload[64];
-	u32 uid = FP_IAPPCLIENT_UID, rlen = 0;
+	u32 uid = FP_IAPPCLIENT_UID, opener = FP_KM5_OPENER_UID, rlen = 0;
 	int ret, err = 0;
 
 	*have_key = false;
@@ -1278,11 +1280,25 @@ static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
 		goto out;
 	}
 
-	app = fp_km5_open(oic, client, "IAppClient_getAppObject(keymaster64)",
-			  name, strlen(name), &err);
+	name_obj = fp_km5_open(oic, client,
+			      "IAppClient_getAppObject(keymaster64)", name,
+			      strlen(name), &err);
 	qcomtee_object_put(client);
-	if (app == NULL_QCOMTEE_OBJECT) {
+	if (name_obj == NULL_QCOMTEE_OBJECT) {
 		pr_err("fp-stage3g: km5 getAppObject failed (%d)\n", err);
+		ret = err;
+		goto out;
+	}
+
+	/*
+	 * The stock ctor's third invoke: IOpener_open(0x96) on the name's object. The object it returns
+	 * is the one every send uses; the name's object itself answers op 0 with QCOMTEE_MSG_ERROR_INVALID.
+	 */
+	app = fp_km5_open(oic, name_obj, "IOpener_open(0x96)", &opener,
+			  sizeof(opener), &err);
+	qcomtee_object_put(name_obj);
+	if (app == NULL_QCOMTEE_OBJECT) {
+		pr_err("fp-stage3g: km5 IOpener_open(0x96) failed (%d)\n", err);
 		ret = err;
 		goto out;
 	}
