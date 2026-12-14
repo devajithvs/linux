@@ -1334,6 +1334,35 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
 	.copy		= q6apm_compr_copy,
 };
 
+static struct snd_soc_dai_driver q6apm_voice_dais[] = {
+	{
+		.name = "VOICEMMODE1p",
+		.id = VOICE_DAI_ID_PLAYBACK,
+		.playback = {
+			.stream_name = "VOICEMMODE1p",
+			.formats = SNDRV_PCM_FMTBIT_S32_LE,
+			.rates = SNDRV_PCM_RATE_48000,
+			.rate_min = 48000,
+			.rate_max = 48000,
+			.channels_min = 2,
+			.channels_max = 2,
+		},
+	},
+	{
+		.name = "VOICEMMODE1c",
+		.id = VOICE_DAI_ID_CAPTURE,
+		.capture = {
+			.stream_name = "VOICEMMODE1c",
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.rates = SNDRV_PCM_RATE_48000,
+			.rate_min = 48000,
+			.rate_max = 48000,
+			.channels_min = 1,
+			.channels_max = 2,
+		},
+	},
+};
+
 static const struct snd_soc_component_driver q6apm_fe_dai_component = {
 	.name		= DRV_NAME,
 	.open		= q6apm_dai_open,
@@ -1370,7 +1399,9 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(dev, pdata);
 
-	return devm_snd_soc_register_component(dev, &q6apm_fe_dai_component, NULL, 0);
+	return devm_snd_soc_register_component(dev, &q6apm_fe_dai_component,
+					       q6apm_voice_dais,
+					       ARRAY_SIZE(q6apm_voice_dais));
 }
 
 #ifdef CONFIG_OF

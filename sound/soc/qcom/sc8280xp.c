@@ -153,6 +153,62 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+static struct snd_soc_dai_link_component sc8280xp_voice_cpu_p = {
+	.name = "q6apm-dai",
+	.dai_name = "VOICEMMODE1p",
+};
+
+static struct snd_soc_dai_link_component sc8280xp_voice_cpu_c = {
+	.name = "q6apm-dai",
+	.dai_name = "VOICEMMODE1c",
+};
+
+/*
+ * The hostless voice front ends are normal (non-DPCM) PCMs: q6apm-dai opens
+ * and starts the stock RX voice graph in the CPU DAI's prepare, so there is no
+ * backend DAI to route to.  The tplg describes the SID 3 graph; these links
+ * are the PCM devices.
+ */
+static int sc8280xp_add_voice_links(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *links, *link;
+	int n = card->num_links;
+
+	links = devm_kcalloc(card->dev, n + 2, sizeof(*links), GFP_KERNEL);
+	if (!links)
+		return -ENOMEM;
+	memcpy(links, card->dai_link, n * sizeof(*links));
+
+	link = &links[n];
+	link->name = "VOICEMMODE1p";
+	link->stream_name = "VOICEMMODE1p";
+	link->id = 2;
+	link->cpus = &sc8280xp_voice_cpu_p;
+	link->num_cpus = 1;
+	link->codecs = &snd_soc_dummy_dlc;
+	link->num_codecs = 1;
+	link->platforms = &snd_soc_dummy_dlc;
+	link->num_platforms = 1;
+	link->playback_only = 1;
+
+	link = &links[n + 1];
+	link->name = "VOICEMMODE1c";
+	link->stream_name = "VOICEMMODE1c";
+	link->id = 3;
+	link->cpus = &sc8280xp_voice_cpu_c;
+	link->num_cpus = 1;
+	link->codecs = &snd_soc_dummy_dlc;
+	link->num_codecs = 1;
+	link->platforms = &snd_soc_dummy_dlc;
+	link->num_platforms = 1;
+	link->capture_only = 1;
+
+	card->dai_link = links;
+	card->num_links = n + 2;
+
+	return 0;
+}
+
 static int sc8280xp_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -173,6 +229,10 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, card);
 	snd_soc_card_set_drvdata(card, data);
 	ret = qcom_snd_parse_of(card);
+	if (ret)
+		return ret;
+
+	ret = sc8280xp_add_voice_links(card);
 	if (ret)
 		return ret;
 
