@@ -451,12 +451,14 @@ err_close:
 				     vg_vcpm_sg[i].len);
 		off += vg_vcpm_sg[i].len;
 	}
-	q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_CLOSE, voice_rx_sg,
-			 ARRAY_SIZE(voice_rx_sg));
-	vg->open = false;
 err_unmap:
 	dev_info(dev, "voice: unmap status %d\n",
 		 q6apm_unmap_memory_fixed_region(dev, graph_id));
+	if (vg->open) {
+		q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_CLOSE, voice_rx_sg,
+				 ARRAY_SIZE(voice_rx_sg));
+		vg->open = false;
+	}
 err_free:
 	dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
 	vg->buf = NULL;
@@ -481,14 +483,20 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 					     vg_vcpm_sg[i].len);
 			off += vg_vcpm_sg[i].len;
 		}
+	}
+
+	if (vg->buf) {
+		ret = q6apm_unmap_memory_fixed_region(dev, graph_id);
+		dev_info(dev, "voice: unmap status %d\n", ret);
+	}
+
+	if (vg->open) {
 		q6apm_voice_mgmt(apm, dev, APM_CMD_GRAPH_CLOSE, voice_rx_sg,
 				 ARRAY_SIZE(voice_rx_sg));
 		vg->open = false;
 	}
 
 	if (vg->buf) {
-		ret = q6apm_unmap_memory_fixed_region(dev, graph_id);
-		dev_info(dev, "voice: unmap status %d\n", ret);
 		dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
 		vg->buf = NULL;
 	}
