@@ -1138,6 +1138,7 @@ static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
  */
 #define FP_IAPPCLIENT_UID	0x97
 #define FP_KM5_OPENER_UID	0x96
+#define FP_KM5_MAX_KEYS		3
 #define FP_KM5_BUF_LEN		0xa000
 #define FP_KM5_GET_VERSION	0x200
 #define FP_KM5_SET_VERSION	0x3121
@@ -1200,7 +1201,7 @@ static struct qcomtee_object *fp_km5_open(struct qcomtee_object_invoke_ctx *oic,
 static int fp_km5_send(struct qcomtee_object_invoke_ctx *oic,
 		       struct qcomtee_object *app, const char *tag,
 		       const u8 *payload, u32 len, u8 *out, u32 out_len,
-		       u32 *rsp_len)
+		       u8 *raw, u32 raw_len, u32 *rsp_len)
 {
 	struct qcomtee_arg u[3] = { 0 };
 	u32 rsp_off = ALIGN(len, 4), status, rlen, data_len, cmd;
@@ -1233,32 +1234,39 @@ static int fp_km5_send(struct qcomtee_object_invoke_ctx *oic,
 			*rsp_len = data_len;
 		if (out && out_len)
 			memcpy(out, data, min(out_len, data_len));
+		if (raw && raw_len)
+			memcpy(raw, buf + rsp_off,
+			       min(raw_len, FP_KM5_BUF_LEN - rsp_off));
 		if (data_len)
 			fp_sha256(data, data_len, sha);
-		pr_info("fp-stage3g: km5 %s cmd %#x ret=0 result=0 status=0 data %u B first4 %*phN last4 %*phN sha256=%*phN\n",
-			tag, cmd, data_len, 4, data,
+		pr_info("fp-stage3g: km5 %s cmd %#x len %u ret=0 result=0 status=0 data %u B first4 %*phN last4 %*phN sha256=%*phN\n",
+			tag, cmd, len, data_len, 4, data,
 			4, data + (data_len >= 4 ? data_len - 4 : 0),
 			(int)sizeof(sha), sha);
+		pr_info("fp-stage3g: km5 %s ob %*phN\n", tag, 24,
+			buf + rsp_off);
 	} else {
-		pr_info("fp-stage3g: km5 %s cmd %#x len %u ret=%d result=%d status=%d data %u B\n",
-			tag, cmd, len, ret, result, (int)status, data_len);
+		pr_info("fp-stage3g: km5 %s cmd %#x len %u ret=%d result=%d status=%d data %u B ob %*phN\n",
+			tag, cmd, len, ret, result, (int)status, data_len,
+			24, buf + rsp_off);
 	}
 
 	kfree(buf);
 	return ret ? ret : (result ? -EIO : (status ? -EIO : 0));
 }
 
-static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
-		      bool *have_key)
+static int fp_km5_run(struct qcomtee *qc, u8 keys[][FP_HMACKEY_LEN],
+		      int *nkeys)
 {
+	static const u32 key_off[FP_KM5_MAX_KEYS] = { 8, 4, 12 };
 	struct qcomtee_object_invoke_ctx *oic;
 	struct qcomtee_object *env, *client, *name_obj, *app;
 	const char *name = FP_KM_NAME;
-	u8 payload[64];
+	u8 payload[64], raw[512] = { 0 };
 	u32 uid = FP_IAPPCLIENT_UID, opener = FP_KM5_OPENER_UID, rlen = 0;
-	int ret, err = 0;
+	int ret, err = 0, i, n;
 
-	*have_key = false;
+	*nkeys = 0;
 	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
 	if (!oic)
 		return -ENOMEM;
@@ -1305,9 +1313,10 @@ static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
 
 	/* 1. GET_VERSION 0x200. A non-zero status stops the sequence: -40 means this ABI did not reach the TA. */
 	fp_wr32(payload, FP_KM5_GET_VERSION);
-	ret = fp_km5_send(oic, app, "GET_VERSION", payload, 4, NULL, 0, &rlen);
+	ret = fp_km5_send(oic, app, "GET_VERSION", payload, 4, NULL, 0,
+			  NULL, 0, &rlen);
 	if (ret) {
-		pr_err("fp-stage3g: km5 GET_VERSION 0x200 was refused; the configure sequence is skipped\n");
+		pr_err("fp-stage3g: km5 GET_VERSION 0x200 was refused; no key is asked for\n");
 		goto out_app;
 	}
 
@@ -1316,35 +1325,60 @@ static int fp_km5_run(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN],
 	memcpy(payload + 4, fp_km_cbor_set_version,
 	       sizeof(fp_km_cbor_set_version));
 	ret = fp_km5_send(oic, app, "SET_VERSION", payload,
-			  4 + sizeof(fp_km_cbor_set_version), NULL, 0, &rlen);
+			  4 + sizeof(fp_km_cbor_set_version), NULL, 0, NULL, 0,
+			  &rlen);
 	if (ret)
-		goto out_app;
+		pr_err("fp-stage3g: km5 SET_VERSION 0x3121 answered %d; 0x205 is still asked for\n",
+		       ret);
 
 	fp_wr32(payload, FP_KM5_CONFIGURE);
 	memcpy(payload + 4, fp_km_cbor_configure, sizeof(fp_km_cbor_configure));
 	ret = fp_km5_send(oic, app, "CONFIGURE", payload,
-			  4 + sizeof(fp_km_cbor_configure), NULL, 0, &rlen);
+			  4 + sizeof(fp_km_cbor_configure), NULL, 0, NULL, 0,
+			  &rlen);
 	if (ret)
-		goto out_app;
+		pr_err("fp-stage3g: km5 CONFIGURE 0x2116 answered %d; 0x205 is still asked for\n",
+		       ret);
 
-	/* 3. The fingerprint HAL's 8-byte {0x205, 2}; the reply data is the HMAC key. */
+	/*
+	 * 3. The fingerprint HAL's 8-byte {0x205, 2}; the reply data is the HMAC key. The 512-byte raw
+	 * copy starts at the OB's first word, so the three candidate key offsets (sendCmd's +8, a raw
+	 * key behind a 4-byte status at +4, and a 12-byte TA header at +12) can all be tried this boot.
+	 */
 	fp_wr32(payload, FP_KM_CMD);
 	fp_wr32(payload + 4, FP_KM_ARG);
-	memset(key, 0, FP_HMACKEY_LEN);
-	ret = fp_km5_send(oic, app, "GET_AUTH_TOKEN_KEY", payload, 8, key,
-			  FP_HMACKEY_LEN, &rlen);
+	ret = fp_km5_send(oic, app, "GET_AUTH_TOKEN_KEY", payload, 8, NULL, 0,
+			  raw, sizeof(raw), &rlen);
+	if (ret) {
+		fp_wr32(payload + 8, 0);
+		pr_info("fp-stage3g: km5 0x205 refused at len 8; retrying as 12 bytes\n");
+		ret = fp_km5_send(oic, app, "GET_AUTH_TOKEN_KEY 12", payload, 12,
+				  NULL, 0, raw, sizeof(raw), &rlen);
+	}
 	if (ret) {
 		pr_err("fp-stage3g: km5 GET_AUTH_TOKEN_KEY 0x205 was refused\n");
 		goto out_app;
 	}
-	if (!rlen) {
-		pr_err("fp-stage3g: km5 0x205 answered 0 with no data\n");
-		ret = -EIO;
-		goto out_app;
+
+	for (i = 0, n = 0; i < FP_KM5_MAX_KEYS; i++) {
+		u8 cand[FP_HMACKEY_LEN], sha[32];
+		int j;
+
+		memcpy(cand, raw + key_off[i], sizeof(cand));
+		for (j = 0; j < n; j++)
+			if (!memcmp(keys[j], cand, sizeof(cand)))
+				break;
+		if (j < n)
+			continue;
+		memcpy(keys[n], cand, sizeof(cand));
+		fp_sha256(cand, sizeof(cand), sha);
+		pr_info("fp-stage3g: km5 key candidate %d at ob+%u sha256=%*phN\n",
+			n, key_off[i], (int)sizeof(sha), sha);
+		n++;
 	}
-	*have_key = true;
-	pr_info("fp-stage3g: km5 0x205 answered 0; a %u-byte key goes to 2020\n",
-		rlen);
+	*nkeys = n;
+	pr_info("fp-stage3g: km5 0x205 answered 0; %d distinct 256-byte candidates\n",
+		n);
 	ret = 0;
 
 out_app:
@@ -1816,7 +1850,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	struct qcomtee_object *spi_app;
 	struct qcomtee_object *jv_started = NULL_QCOMTEE_OBJECT;
 	struct qcomtee_object *jv_app;
-	u8 km_key[FP_HMACKEY_LEN] = { 0 };
+	u8 km_keys[FP_KM5_MAX_KEYS][FP_HMACKEY_LEN] = { 0 };
+	int nkm = 0;
 	bool have_km = false;
 	u8 sha[32];
 	int ret, i;
@@ -1836,7 +1871,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * session costs two opens and one send and does not power the sensor.
 	 */
 	if (mode == 5) {
-		ret = fp_km5_run(qc, km_key, &have_km);
+		ret = fp_km5_run(qc, km_keys, &nkm);
+		have_km = nkm > 0;
 		if (!have_km) {
 			pr_info("fp-stage3g: km5 no key (%d); the fingerprint chain is skipped\n",
 				ret);
@@ -2008,15 +2044,27 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 4 = H1+H2: keymaster64 cmd 0x205, then 2020 with that response and 2006, then one 2007 (H3).
 	 */
 	if (mode == 4) {
-		if (!fp_keymaster_key(qc, km_key))
+		if (!fp_keymaster_key(qc, km_keys[0]))
 			have_km = true;
 		else
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
 	if (mode == 2 || mode == 3 || mode == 4 || mode == 5) {
-		ret = fp_session_token(qc, jv_app, mode == 3,
-				       have_km ? km_key : NULL);
-		pr_info("fp-stage3g: token session mode %d -> %d\n", mode, ret);
+		if (mode == 5 && have_km) {
+			for (i = 0; i < nkm; i++) {
+				ret = fp_session_token(qc, jv_app, false,
+						       km_keys[i]);
+				pr_info("fp-stage3g: token session mode 5 key %d -> %d\n",
+					i, ret);
+				if (!ret)
+					break;
+			}
+		} else {
+			ret = fp_session_token(qc, jv_app, mode == 3,
+					       have_km ? km_keys[0] : NULL);
+			pr_info("fp-stage3g: token session mode %d -> %d\n",
+				mode, ret);
+		}
 	} else {
 		ret = fp_replay_session(qc, jv_app);
 		if (ret)
