@@ -87,6 +87,23 @@
 #define FP_SPI_MAX_SIZE		SZ_4M
 #define FP_JV_MAX_SIZE		SZ_16M
 
+/*
+ * Keymaster (F0781): the stock HAL starts app "keymaster64" with sb_size 4096, sends one 8-byte command
+ * {0x205, 2} and reads a 256-byte response, then passes that response as-is to the fingerprint TA in 2020.
+ * The TA image is the phone's own read-only `keymaster` firmware partition (A/B, loaded by XBL at boot); its
+ * assembled ELF layout is staged as FP_KM_PATH and is never committed. Start by name first (a preloaded app
+ * needs no image), then load the staged image through UID 122 and start it by name.
+ */
+#define FP_KM_NAME		"keymaster64"
+#define FP_KM_ALT_NAME		"keymaster"
+#define FP_KM_PATH		"/var/lib/fingerprint/images/keymaster64.img"
+#define FP_KM_MAX_SIZE		SZ_4M
+#define FP_KM_CMD		0x205
+#define FP_KM_ARG		2
+#define FP_KM_CMD_LEN		8
+#define FP_KM_RSP_LEN		0x100
+#define FP_KM_SB_LEN		SZ_4K
+
 /* uff_spi query: module 0, cmd -1, 0x198 bytes, name at +0xd8, TA index at +0xc0. */
 #define FP_QUERY_LEN		0x198
 #define FP_QUERY_STATUS		0x10	/* reply header: status */
@@ -923,6 +940,173 @@ static int fp_hmac_sha256(const u8 *key, size_t keylen, const u8 *data,
 	return ret;
 }
 
+/*
+ * One legacy send_cmd to the started keymaster app: the 8-byte command at buffer+0, the command length in the
+ * 64-byte request header, and the response read back from the same memory object (the argument shape the fp
+ * sends already use). The caller supplies @buffer_len because the stock HAL starts this app with sb_size 4096
+ * while the command itself is 8 bytes; both shapes are legitimate and the boot tries them in that order.
+ */
+static int fp_km_send(struct qcomtee *qc, struct qcomtee_object *app,
+		      u32 buffer_len, u8 rsp[FP_KM_RSP_LEN])
+{
+	struct qcomtee_object_invoke_ctx *oic;
+	struct qcomtee_object *mem;
+	struct tee_shm *shm;
+	u8 req[64] = { 0 }, rsp_hdr[64] = { 0 };
+	u8 req_out[64] = { 0 }, rsp_out[64] = { 0 };
+	u8 sha[32];
+	u32 offsets[4] = { 4, 0, 0, 0 };
+	struct qcomtee_arg u[11] = { 0 };
+	u32 is64 = 1;
+	u8 *buf;
+	int ret, result = 0, i;
+
+	shm = tee_shm_alloc_kernel_buf(qc->ctx, FP_KM_SB_LEN);
+	if (IS_ERR(shm)) {
+		pr_err("fp-stage3g: keymaster shm alloc: %ld\n", PTR_ERR(shm));
+		return PTR_ERR(shm);
+	}
+	buf = tee_shm_get_va(shm, 0);
+	if (IS_ERR(buf)) {
+		ret = PTR_ERR(buf);
+		tee_shm_free(shm);
+		return ret;
+	}
+	memset(buf, 0, FP_KM_SB_LEN);
+	fp_wr32(buf + 0x0, FP_KM_CMD);
+	fp_wr32(buf + 0x4, FP_KM_ARG);
+	fp_wr32(req, buffer_len);
+
+	ret = qcomtee_memobj_kernel_buf(&mem, shm);
+	if (ret) {
+		tee_shm_free(shm);
+		return ret;
+	}
+	qcomtee_object_get(mem);
+
+	oic = qcomtee_object_invoke_ctx_alloc(qc->ctx);
+	if (!oic) {
+		qcomtee_object_put(mem);
+		qcomtee_object_put(mem);
+		return -ENOMEM;
+	}
+
+	u[0].type = QCOMTEE_ARG_TYPE_IB;
+	u[0].b.addr = req;
+	u[0].b.size = sizeof(req);
+	u[1].type = QCOMTEE_ARG_TYPE_IB;
+	u[1].b.addr = rsp_hdr;
+	u[1].b.size = sizeof(rsp_hdr);
+	u[2].type = QCOMTEE_ARG_TYPE_IB;
+	u[2].b.addr = offsets;
+	u[2].b.size = sizeof(offsets);
+	u[3].type = QCOMTEE_ARG_TYPE_IB;
+	u[3].b.addr = &is64;
+	u[3].b.size = sizeof(is64);
+	u[4].type = QCOMTEE_ARG_TYPE_OB;
+	u[4].b.addr = req_out;
+	u[4].b.size = sizeof(req_out);
+	u[5].type = QCOMTEE_ARG_TYPE_OB;
+	u[5].b.addr = rsp_out;
+	u[5].b.size = sizeof(rsp_out);
+	for (i = 6; i < 10; i++) {
+		u[i].type = QCOMTEE_ARG_TYPE_IO;
+		u[i].o = NULL_QCOMTEE_OBJECT;
+	}
+	u[6].o = mem;
+
+	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u, &result);
+	pr_info("fp-stage3g: keymaster cmd %#x arg %u buffer_len %u ret=%d result=%d rsp_hdr %*phN\n",
+		FP_KM_CMD, FP_KM_ARG, buffer_len, ret, result,
+		(int)sizeof(rsp_out), rsp_out);
+
+	/* The response is the 2020 key field; only its length, ends and hash reach a log (never the key). */
+	if (!ret && !result) {
+		memcpy(rsp, buf, FP_KM_RSP_LEN);
+		ret = fp_sha256(rsp, FP_KM_RSP_LEN, sha);
+		pr_info("fp-stage3g: keymaster response %d B first4 %*phN last4 %*phN sha256=%*phN\n",
+			FP_KM_RSP_LEN, 4, rsp, 4, rsp + FP_KM_RSP_LEN - 4,
+			(int)sizeof(sha), sha);
+	} else {
+		pr_err("fp-stage3g: keymaster cmd did not complete; no response\n");
+	}
+
+	qcomtee_object_put(mem);
+	kfree(oic);
+
+	return ret ? ret : (result ? -EIO : 0);
+}
+
+/*
+ * H1: get the 256-byte Keymaster HMAC key. The TA is preloaded by XBL from the read-only keymaster partition on
+ * this phone, so the stock HAL's own start by name is the first attempt; if the loader does not know the name,
+ * the partition's assembled image (staged by the step, not committed) is loaded through UID 122 and started.
+ */
+static int fp_keymaster_key(struct qcomtee *qc, u8 key[FP_HMACKEY_LEN])
+{
+	struct qcomtee_object *app = NULL_QCOMTEE_OBJECT;
+	struct qcomtee_object *ctl = NULL_QCOMTEE_OBJECT;
+	void *img = NULL;
+	size_t len = 0;
+	u8 sha[32];
+	bool zero = true;
+	int ret, i;
+
+	ret = fp_start_app(qc, FP_KM_NAME, &app);
+	if (ret) {
+		pr_info("fp-stage3g: keymaster start \"%s\" failed (%d); trying \"%s\"\n",
+			FP_KM_NAME, ret, FP_KM_ALT_NAME);
+		ret = fp_start_app(qc, FP_KM_ALT_NAME, &app);
+	}
+	if (ret) {
+		ret = fp_read_ta(FP_KM_PATH, FP_KM_MAX_SIZE, &img, &len, sha);
+		if (ret) {
+			pr_err("fp-stage3g: no keymaster image at %s; H1 has no app\n",
+			       FP_KM_PATH);
+			return ret;
+		}
+		pr_info("fp-stage3g: keymaster image %s %zu B sha256=%*phN\n",
+			FP_KM_PATH, len, (int)sizeof(sha), sha);
+		ret = fp_load_buffer(qc, FP_KM_NAME, img, len, &ctl);
+		kvfree(img);
+		if (ret) {
+			pr_err("fp-stage3g: keymaster load failed (%d)\n", ret);
+			return ret;
+		}
+		ret = fp_start_app(qc, FP_KM_NAME, &app);
+		if (ret) {
+			pr_err("fp-stage3g: keymaster start after load failed (%d)\n",
+			       ret);
+			qcomtee_object_put(ctl);
+			return ret;
+		}
+		qcomtee_object_put(ctl);
+	}
+
+	memset(key, 0, FP_HMACKEY_LEN);
+	ret = fp_km_send(qc, app, FP_KM_CMD_LEN, key);
+	if (!ret) {
+		for (i = 0; i < FP_HMACKEY_LEN; i++) {
+			if (key[i]) {
+				zero = false;
+				break;
+			}
+		}
+	}
+	if (ret || zero) {
+		pr_info("fp-stage3g: keymaster first send ret=%d empty=%d; retrying with buffer_len %d\n",
+			ret, zero, FP_KM_SB_LEN);
+		ret = fp_km_send(qc, app, FP_KM_SB_LEN, key);
+	}
+
+	qcomtee_object_put(app);
+
+	if (ret)
+		pr_err("fp-stage3g: keymaster key unavailable (%d); H2 falls back to the invented key\n",
+		       ret);
+	return ret;
+}
+
 struct fp_token {
 	u8 key[FP_HMACKEY_LEN];
 	u64 challenge;
@@ -964,11 +1148,13 @@ static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
  * token). @enrol_after runs the stock 2007/2004/2003/2008/2022/2102 per-touch cycle 20 times and then one
  * ENUMERATE, which is the morning's finger test; without it the boot stops after 2006 (no finger needed).
  *
- * The key is ours, not Keymaster's: the TA checks the token against the key it is given in 2020. A zero status
- * on 2006 therefore answers whether mainline can mint its own token; 105 is the challenge check, 108 the HMAC.
+ * @km_key is the 256-byte response from keymaster64 cmd 0x205 (H2): it is sent as-is through 2020 and the token
+ * is HMAC'd with it. NULL keeps the invented-key candidates that F0781 measured at 108. A zero status on 2006
+ * answers whether the key works; 105 is the challenge check, 108 the HMAC. With a key, an accepted 2006 is
+ * followed by one 2007 without a finger (H3), so the morning test's first send is already recorded.
  */
 static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
-			    bool enrol_after)
+			    bool enrol_after, const u8 *km_key)
 {
 	static const struct {
 		u32 cmd, len;
@@ -1007,8 +1193,11 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
 						    (reply + FP_PRE_ENROLL_CHALLENGE)));
 	token.timestamp = ktime_get_real_seconds();
-	for (i = 0; i < FP_HMACKEY_LEN; i++)
-		token.key[i] = (u8)i;
+	if (km_key)
+		memcpy(token.key, km_key, FP_HMACKEY_LEN);
+	else
+		for (i = 0; i < FP_HMACKEY_LEN; i++)
+			token.key[i] = (u8)i;
 
 	/* The token's 37-byte prefix is what HMAC-SHA256 covers (HMAC field excluded). */
 	prefix[0] = 0;
@@ -1025,9 +1214,11 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	/*
 	 * One boot, three candidate keys, each followed by its own 2006. The TA's HMAC input is the
 	 * token's first 37 bytes (F0781's fp_generate_hmac call at 0x15bf4 passes len 0x25); what it
-	 * rejects is the key. Candidate 0 is Weirdfish's empty key with no 2020; 1 is our 256-byte key
-	 * sent through 2020 and used for the HMAC; 2 is 2020's key but an empty-key HMAC (the shape if
-	 * fp_set_hmackey refuses the blob). The first zero ends the run.
+	 * rejects is the key. Without a keymaster key, candidate 0 is Weirdfish's empty key with no 2020;
+	 * 1 is our 256-byte key sent through 2020 and used for the HMAC; 2 is 2020's key but an empty-key
+	 * HMAC (the shape if fp_set_hmackey refuses the blob). With the keymaster response, all three send
+	 * that 256-byte blob through 2020 and vary only where its HMAC key sits (the whole blob, its first
+	 * 32 bytes, its last 32). The first zero ends the run.
 	 */
 	struct {
 		const char *name;
@@ -1041,6 +1232,15 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 		{ "2020 key, empty-key HMAC", true, NULL, 0 },
 	};
 	int c;
+
+	if (km_key) {
+		cand[0] = (typeof(cand[0])){ "keymaster blob, HMAC the 256-byte blob",
+					     true, token.key, FP_HMACKEY_LEN };
+		cand[1] = (typeof(cand[1])){ "keymaster blob, HMAC its first 32 B",
+					     true, token.key, 32 };
+		cand[2] = (typeof(cand[2])){ "keymaster blob, HMAC its last 32 B",
+					     true, token.key + FP_HMACKEY_LEN - 32, 32 };
+	}
 
 	for (c = 0; c < ARRAY_SIZE(cand); c++) {
 		if (cand[c].setkey) {
@@ -1073,6 +1273,17 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	}
 	if (c == ARRAY_SIZE(cand))
 		pr_err("fp-stage3g: no candidate token accepted; 108 is the HMAC check\n");
+	if (km_key && c < ARRAY_SIZE(cand)) {
+		/* H3: 2006 answered 0. One 2007 without a finger records the answer the morning test's
+		 * first touch will get, so that boot needs only the bright spot and the owner. */
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "ENROLL_DOWN(2007) no finger",
+				 FP_CMD_ENROLL_DOWN, FP_CMD_ENROLL_DOWN_LEN,
+				 FP_EXTRA_LEN, true, NULL, NULL, reply,
+				 sizeof(reply));
+		status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		pr_info("fp-stage3g: H3 2007 without a finger status %d\n", status);
+	}
 	if (!enrol_after)
 		return c == ARRAY_SIZE(cand) ? -EIO : 0;
 	/*
@@ -1358,6 +1569,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	struct qcomtee_object *spi_app;
 	struct qcomtee_object *jv_started = NULL_QCOMTEE_OBJECT;
 	struct qcomtee_object *jv_app;
+	u8 km_key[FP_HMACKEY_LEN] = { 0 };
+	bool have_km = false;
 	u8 sha[32];
 	int ret, i;
 
@@ -1528,10 +1741,18 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 
 	/*
 	 * Trigger mode: 1 = F0778's zero-token session; 2 = the token order (2005, 2020, 2006) and stop;
-	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test).
+	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test);
+	 * 4 = H1+H2: keymaster64 cmd 0x205, then 2020 with that response and 2006, then one 2007 (H3).
 	 */
-	if (mode == 2 || mode == 3) {
-		ret = fp_session_token(qc, jv_app, mode == 3);
+	if (mode == 4) {
+		if (!fp_keymaster_key(qc, km_key))
+			have_km = true;
+		else
+			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
+	}
+	if (mode == 2 || mode == 3 || mode == 4) {
+		ret = fp_session_token(qc, jv_app, mode == 3,
+				       have_km ? km_key : NULL);
 		pr_info("fp-stage3g: token session mode %d -> %d\n", mode, ret);
 	} else {
 		ret = fp_replay_session(qc, jv_app);
@@ -1562,7 +1783,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '3')
+	if (buf[0] >= '1' && buf[0] <= '4')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
