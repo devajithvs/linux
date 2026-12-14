@@ -1644,6 +1644,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	};
 	struct fp_token token = { 0 };
 	u8 prefix[37] = { 0 };
+	u8 shared_pad[FP_HMACKEY_LEN] = { 0 }, zero_key[FP_HMACKEY_LEN] = { 0 };
 	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
 	int i, ret, status;
 
@@ -1690,41 +1691,51 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 		return ret;
 
 	/*
-	 * One boot, three candidate keys, each followed by its own 2006. The TA's HMAC input is the
+	 * One boot, all candidate HMAC keys, each followed by its own 2006. The TA's HMAC input is the
 	 * token's first 37 bytes (F0781's fp_generate_hmac call at 0x15bf4 passes len 0x25); what it
 	 * rejects is the key. Without a keymaster key, candidate 0 is Weirdfish's empty key with no 2020;
 	 * 1 is our 256-byte key sent through 2020 and used for the HMAC; 2 is 2020's key but an empty-key
-	 * HMAC (the shape if fp_set_hmackey refuses the blob). With the keymaster response, all three send
-	 * that 256-byte blob through 2020 and vary only where its HMAC key sits (the whole blob, its first
-	 * 32 bytes, its last 32). The first zero ends the run.
+	 * HMAC (the shape if fp_set_hmackey refuses the blob). With the keymaster response, 2020 always
+	 * carries the raw 256-byte wrapper and only the HMAC key varies: the 0x220f shared key (32 B, and
+	 * any zero padding up to a full SHA-256 block is the same HMAC), that key zero-padded to the 256
+	 * the TA stores, 256 zero bytes and 32 zero bytes (the two shapes if the decapsulation at uff_jv
+	 * 0x1593c fails and the zeroed out buffer is stored), the wrapper's first 32 B and its blob.
 	 */
 	struct {
 		const char *name;
 		bool setkey;
 		const u8 *key;
 		size_t keylen;
-	} cand[] = {
+	} cand[6] = {
 		{ "no 2020, empty-key HMAC", false, NULL, 0 },
 		{ "2020 key, HMAC with the same 256-byte key", true, token.key,
 		  sizeof(token.key) },
 		{ "2020 key, empty-key HMAC", true, NULL, 0 },
 	};
-	int c;
+	int c, ncand = 3;
 
 	if (km_key) {
+		memcpy(shared_pad, km_shared ? km_shared : token.key, 32);
 		cand[0] = (typeof(cand[0])){ "2020 raw response, HMAC the shared key",
 					     true, km_shared, 32 };
-		cand[1] = (typeof(cand[1])){ "2020 raw response, HMAC its first 32 B",
+		cand[1] = (typeof(cand[1])){ "2020 raw response, HMAC the shared key padded to 256",
+					     true, shared_pad, FP_HMACKEY_LEN };
+		cand[2] = (typeof(cand[2])){ "2020 raw response, HMAC 256 zero bytes",
+					     true, zero_key, FP_HMACKEY_LEN };
+		cand[3] = (typeof(cand[3])){ "2020 raw response, HMAC 32 zero bytes",
+					     true, zero_key, 32 };
+		cand[4] = (typeof(cand[4])){ "2020 raw response, HMAC its first 32 B",
 					     true, token.key, 32 };
-		cand[2] = (typeof(cand[2])){ "2020 raw response, HMAC the key blob",
+		cand[5] = (typeof(cand[5])){ "2020 raw response, HMAC the key blob",
 					     true, token.key + 12, 32 };
+		ncand = ARRAY_SIZE(cand);
 		if (!km_shared) {
 			cand[0].key = token.key;
 			cand[0].keylen = FP_HMACKEY_LEN;
 		}
 	}
 
-	for (c = 0; c < ARRAY_SIZE(cand); c++) {
+	for (c = 0; c < ncand; c++) {
 		if (cand[c].setkey) {
 			memset(reply, 0, sizeof(reply));
 			ret = fp_request(qc, app, "SET_HMACKEY(2020) 256-byte key",
@@ -1753,9 +1764,9 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 			break;
 		}
 	}
-	if (c == ARRAY_SIZE(cand))
+	if (c == ncand)
 		pr_err("fp-stage3g: no candidate token accepted; 108 is the HMAC check\n");
-	if (km_key && c < ARRAY_SIZE(cand)) {
+	if (km_key && c < ncand) {
 		/* H3: 2006 answered 0. One 2007 without a finger records the answer the morning test's
 		 * first touch will get, so that boot needs only the bright spot and the owner. */
 		memset(reply, 0, sizeof(reply));
@@ -1767,7 +1778,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 		pr_info("fp-stage3g: H3 2007 without a finger status %d\n", status);
 	}
 	if (!enrol_after)
-		return c == ARRAY_SIZE(cand) ? -EIO : 0;
+		return c == ncand ? -EIO : 0;
 	/*
 	 * Mode 3 keeps going even when no candidate token was accepted: its question is whether the TA's
 	 * enroll_down/capture path runs without an accepted 2006 and what the bright spot does to the
