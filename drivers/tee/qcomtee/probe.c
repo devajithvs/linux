@@ -126,6 +126,34 @@
 #define FP_CMD_PRE_ENROLL_LEN		0x80
 #define FP_CMD_ENROLL			2006
 #define FP_CMD_ENROLL_LEN		0xc8
+/*
+ * The token order the stock HAL runs for 2006 (TA decode, F0781): PRE_ENROLL 2005 returns a
+ * challenge at reply+0x78 that the TA also stores in its context; Keymaster gives the HAL a
+ * 256-byte HMAC key, which SET_HMACKEY 2020 carries at request+0x30 (0x130-byte send); ENROLL
+ * 2006 carries a 69-byte packed hw_auth_token at request+0x35 whose HMAC-SHA256 covers the first
+ * 37 bytes and is checked against that key. The enrol loop is the stock 2007/2004/2003/2008/
+ * 2022/2102 per touch.
+ */
+#define FP_CMD_SET_HMACKEY		2020
+#define FP_CMD_SET_HMACKEY_LEN		0x130
+#define FP_CMD_ENROLL_DOWN		2007
+#define FP_CMD_ENROLL_DOWN_LEN		0x90
+#define FP_CMD_CAPTURE_IMG		2004
+#define FP_CMD_CAPTURE_IMG_LEN		0xb8
+#define FP_CMD_GET_FEATURE		2003
+#define FP_CMD_GET_FEATURE_LEN		0xa0
+#define FP_CMD_ENROLL_IMAGE		2008
+#define FP_CMD_ENROLL_IMAGE_LEN		0xb0
+#define FP_CMD_ENROLL_FINISH		2102
+#define FP_CMD_ENROLL_FINISH_LEN	0x30
+#define FP_HMACKEY_OFF			0x30
+#define FP_HMACKEY_LEN			0x100
+#define FP_TOKEN_OFF			0x35
+#define FP_TOKEN_LEN			0x45
+#define FP_TOKEN_HMAC_OFF		0x25
+#define FP_PRE_ENROLL_CHALLENGE		0x78
+#define FP_ENROL_TOUCH_X		0x32
+#define FP_ENROL_TOUCH_Y		0x34
 /* The stock capture's path; its user id 0 is the only group value the log names (the packet field is not dumped). */
 #define FP_ACTIVE_GROUP_PATH		"/data/vendor_de/0/fpdata"
 
@@ -866,6 +894,204 @@ static int fp_replay_session(struct qcomtee *qc, struct qcomtee_object *app)
 	return nonzero ? -EIO : 0;
 }
 
+/* HMAC-SHA256 over the token's 37-byte prefix with the 2020 key (the TA's fp_generate_hmac). */
+static int fp_hmac_sha256(const u8 *key, size_t keylen, const u8 *data,
+			  size_t len, u8 out[32])
+{
+	struct crypto_shash *tfm;
+	struct shash_desc *desc;
+	size_t size;
+	int ret;
+
+	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+	if (IS_ERR(tfm)) {
+		pr_err("fp-stage3g: hmac(sha256) unavailable: %ld\n", PTR_ERR(tfm));
+		return PTR_ERR(tfm);
+	}
+	size = sizeof(*desc) + crypto_shash_descsize(tfm);
+	desc = kzalloc(size, GFP_KERNEL);
+	if (!desc) {
+		crypto_free_shash(tfm);
+		return -ENOMEM;
+	}
+	desc->tfm = tfm;
+	ret = crypto_shash_setkey(tfm, key, keylen);
+	if (!ret)
+		ret = crypto_shash_digest(desc, data, len, out);
+	kfree(desc);
+	crypto_free_shash(tfm);
+	return ret;
+}
+
+struct fp_token {
+	u8 key[FP_HMACKEY_LEN];
+	u64 challenge;
+	u64 timestamp;
+	u8 hmac[32];
+};
+
+static void fp_fill_hmackey(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_token *t = arg;
+
+	if (len < FP_CMD_SET_HMACKEY_LEN)
+		return;
+	/* The TA's 2020 handler takes request+0x30, 0x100 bytes (fp_set_hmackey). */
+	memcpy(buf + FP_HMACKEY_OFF, t->key, sizeof(t->key));
+}
+
+static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_token *t = arg;
+	u8 *tok;
+
+	if (len < FP_CMD_ENROLL_LEN)
+		return;
+	/* The byte at +0x34 is the version the request expects, and the token carries it at +0x35. */
+	buf[FP_TOKEN_OFF - 1] = 0;
+	tok = buf + FP_TOKEN_OFF;
+	tok[0] = 0;					/* version */
+	put_unaligned_le64(t->challenge, tok + 1);
+	put_unaligned_le64(0, tok + 9);			/* user id */
+	put_unaligned_le64(0, tok + 17);		/* authenticator id */
+	put_unaligned_le32(1, tok + 25);		/* type: fingerprint */
+	put_unaligned_le64(t->timestamp, tok + 29);
+	memcpy(tok + FP_TOKEN_HMAC_OFF, t->hmac, sizeof(t->hmac));
+}
+
+/*
+ * The stock 2006 order: 2002, 2022/2011/2018, 2005 (returns the challenge), 2020 (the HMAC key), 2006 (the
+ * token). @enrol_after runs the stock 2007/2004/2003/2008/2022/2102 per-touch cycle 20 times and then one
+ * ENUMERATE, which is the morning's finger test; without it the boot stops after 2006 (no finger needed).
+ *
+ * The key is ours, not Keymaster's: the TA checks the token against the key it is given in 2020. A zero status
+ * on 2006 therefore answers whether mainline can mint its own token; 105 is the challenge check, 108 the HMAC.
+ */
+static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
+			    bool enrol_after)
+{
+	static const struct {
+		u32 cmd, len;
+	} setup[] = {
+		{ FP_CMD_SET_ACTIVE_GROUP, FP_CMD_SET_ACTIVE_GROUP_LEN },
+		{ FP_CMD_GET_DCSINFO, FP_CMD_GET_DCSINFO_LEN },
+		{ FP_CMD_GET_AUTH_ID, FP_CMD_GET_AUTH_ID_LEN },
+		{ FP_CMD_ENUMERATE, FP_CMD_ENUMERATE_LEN },
+	};
+	struct fp_token token = { 0 };
+	u8 prefix[37] = { 0 };
+	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
+	int i, ret, status;
+
+	/* 2002 first, with the capture's group and path; the TA's group open runs here. */
+	ret = fp_request(qc, app, "SET_ACTIVE_GROUP(2002)", FP_CMD_SET_ACTIVE_GROUP,
+			 FP_CMD_SET_ACTIVE_GROUP_LEN, FP_EXTRA_LEN, false,
+			 fp_fill_active_group, NULL, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	for (i = 1; i < ARRAY_SIZE(setup); i++) {
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "token setup", setup[i].cmd, setup[i].len,
+				 FP_EXTRA_LEN, false, NULL, NULL, reply, sizeof(reply));
+		if (ret)
+			return ret;
+	}
+
+	/* 2005 PRE_ENROLL: the TA generates the challenge (reply+0x78) and stores it in its context. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "PRE_ENROLL(2005)", FP_CMD_PRE_ENROLL,
+			 FP_CMD_PRE_ENROLL_LEN, FP_EXTRA_LEN, true, NULL, NULL,
+			 reply, sizeof(reply));
+	if (ret)
+		return ret;
+	token.challenge = le64_to_cpu(get_unaligned((const __le64 *)
+						    (reply + FP_PRE_ENROLL_CHALLENGE)));
+	token.timestamp = ktime_get_real_seconds();
+	for (i = 0; i < FP_HMACKEY_LEN; i++)
+		token.key[i] = (u8)i;
+
+	/* The token's 37-byte prefix is what HMAC-SHA256 covers (HMAC field excluded). */
+	prefix[0] = 0;
+	put_unaligned_le64(token.challenge, prefix + 1);
+	put_unaligned_le64(0, prefix + 9);
+	put_unaligned_le64(0, prefix + 17);
+	put_unaligned_le32(1, prefix + 25);
+	put_unaligned_le64(token.timestamp, prefix + 29);
+	ret = fp_hmac_sha256(token.key, sizeof(token.key), prefix, sizeof(prefix),
+			     token.hmac);
+	if (ret)
+		return ret;
+
+	/* 2020 SET_HMACKEY, the stock length and key offset. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "SET_HMACKEY(2020) 256-byte key", FP_CMD_SET_HMACKEY,
+			 FP_CMD_SET_HMACKEY_LEN, FP_EXTRA_LEN, false,
+			 fp_fill_hmackey, &token, reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: SET_HMACKEY(2020) status %d\n", status);
+	if (ret || status)
+		return ret ? ret : -EIO;
+
+	/* 2006 ENROLL with the minted token; challenge %#llx, timestamp %llu. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "ENROLL(2006) minted token", FP_CMD_ENROLL,
+			 FP_CMD_ENROLL_LEN, FP_EXTRA_LEN, true, fp_fill_enrol,
+			 &token, reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: ENROLL(2006) challenge %#llx timestamp %llu status %d\n",
+		token.challenge, token.timestamp, status);
+	if (ret || status)
+		return ret ? ret : -EIO;
+	if (!enrol_after)
+		return 0;
+
+	/* The stock per-touch cycle, up to 20 touches; a still finger yields no progress and the loop says so. */
+	for (i = 0; i < 20; i++) {
+		int s2007, s2004, s2003, s2008;
+
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "ENROLL_DOWN(2007)", FP_CMD_ENROLL_DOWN,
+				 FP_CMD_ENROLL_DOWN_LEN, FP_EXTRA_LEN, false,
+				 NULL, NULL, reply, sizeof(reply));
+		s2007 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "CAPTURE_IMG(2004)", FP_CMD_CAPTURE_IMG,
+				 FP_CMD_CAPTURE_IMG_LEN, FP_EXTRA_LEN, false,
+				 NULL, NULL, reply, sizeof(reply));
+		s2004 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "GET_FEATURE(2003)", FP_CMD_GET_FEATURE,
+				 FP_CMD_GET_FEATURE_LEN, FP_EXTRA_LEN, false,
+				 NULL, NULL, reply, sizeof(reply));
+		s2003 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "ENROLL_IMAGE(2008)", FP_CMD_ENROLL_IMAGE,
+				 FP_CMD_ENROLL_IMAGE_LEN, FP_EXTRA_LEN, true,
+				 NULL, NULL, reply, sizeof(reply));
+		s2008 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		fp_request(qc, app, "GET_DCSINFO(2022)", FP_CMD_GET_DCSINFO,
+			   FP_CMD_GET_DCSINFO_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+			   reply, sizeof(reply));
+		fp_request(qc, app, "ENROLL_FINISH(2102)", FP_CMD_ENROLL_FINISH,
+			   FP_CMD_ENROLL_FINISH_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+			   reply, sizeof(reply));
+		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
+			i + 1, s2007, s2004, s2003, s2008);
+		msleep(800);
+	}
+
+	/* A saved template shows as a non-empty enumeration after the loop. */
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "ENUMERATE(2018) after", FP_CMD_ENUMERATE,
+			 FP_CMD_ENUMERATE_LEN, FP_EXTRA_LEN, true, NULL, NULL,
+			 reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: ENUMERATE after the loop status %d count=%u id0=%u\n",
+		status, fp_rd32(reply + 0x80), fp_rd32(reply + 0x84));
+
+	return 0;
+}
+
 static void fp_log_spi_init_reply(const u8 *buf)
 {
 	char name[33];
@@ -1088,7 +1314,7 @@ static int fp_unload(struct qcomtee *qc, struct qcomtee_object *ctl)
 	return ret ? ret : (result ? -EIO : 0);
 }
 
-static int fp_do_sequence(struct qcomtee *qc)
+static int fp_do_sequence(struct qcomtee *qc, int mode)
 {
 	void *img = NULL;
 	size_t len = 0;
@@ -1264,10 +1490,18 @@ static int fp_do_sequence(struct qcomtee *qc)
 			nz);
 	}
 
-	/* M2/M3: the stock session, every send with the 61,440-byte extra; stop before 2007 (M4). */
-	ret = fp_replay_session(qc, jv_app);
-	if (ret)
-		pr_err("fp-stage3g: the session had a non-zero answer; the log names it\n");
+	/*
+	 * Trigger mode: 1 = F0778's zero-token session; 2 = the token order (2005, 2020, 2006) and stop;
+	 * 3 = the token order and then the stock per-touch enrol loop (the morning's finger test).
+	 */
+	if (mode == 2 || mode == 3) {
+		ret = fp_session_token(qc, jv_app, mode == 3);
+		pr_info("fp-stage3g: token session mode %d -> %d\n", mode, ret);
+	} else {
+		ret = fp_replay_session(qc, jv_app);
+		if (ret)
+			pr_err("fp-stage3g: the session had a non-zero answer; the log names it\n");
+	}
 
 out:
 	if (jv_started != NULL_QCOMTEE_OBJECT)
@@ -1288,12 +1522,15 @@ out:
 static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 			      const char *buf, size_t count)
 {
-	int ret;
+	int mode = 1, ret;
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
+	if (buf[0] >= '1' && buf[0] <= '3')
+		mode = buf[0] - '0';
+	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
-	ret = fp_do_sequence(fp_probe_qc);
+	ret = fp_do_sequence(fp_probe_qc, mode);
 	return ret < 0 ? ret : count;
 }
 
