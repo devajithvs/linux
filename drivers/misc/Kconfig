@@ -490,6 +490,19 @@ config XILINX_SDFEC
 
 	  If unsure, say N.
 
+config FP_SENSOR
+	tristate "Generic fingerprint sensor power and reset driver"
+	depends on OF && GPIOLIB && REGULATOR
+	help
+	  This driver controls the power supply and reset line of a fingerprint
+	  sensor described by a device tree node with compatible
+	  "oplus,fp_spi". It exposes a write-only character device
+	  /dev/fp-sensor whose write accepts power_on, reset, power_reset and
+	  power_off commands.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called fp-sensor.
+
 config MISC_RTSX
 	tristate
 	default MISC_RTSX_PCI || MISC_RTSX_USB

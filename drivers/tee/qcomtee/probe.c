@@ -43,12 +43,9 @@
 #include <linux/kobject.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/fs.h>
-#include <linux/gpio/consumer.h>
+#include <linux/fp_sensor.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
-#include <linux/of.h>
-#include <linux/platform_device.h>
-#include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -231,28 +228,6 @@ static_assert(ARRAY_SIZE(fp_ta_config_keys) == 62);
 #define FP_TZMEM_SIZE		SZ_16M
 #define FP_REGION_ALIGN		SZ_4M
 
-/*
- * Shipped node: ldo-config = <3008000 3008000 150000>, reset GPIO 55, delay-time 0. The timings are the stock
- * driver's: fp_power_on's msleep(30) after the rail (0x4284), fp_hw_reset's 5 ms low + 10 ms settle (0x4678,
- * 0x4694), and fp_power_reset's reset low, rail off 30+50 ms, rail on 30+10 ms, reset high, 3 ms
- * (results/fingerprint/2026-12-11-stage3i/01-power-sequence.txt).
- */
-#define FP_L14B_UV		3008000
-#define FP_RESET_LOW_US		5000
-#define FP_RESET_SETTLE_US	10000
-#define FP_RAIL_SETTLE_MS	30
-#define FP_RAIL_OFF_MS		50
-#define FP_POST_POWER_ON_MS	10
-#define FP_RESET_RELEASE_MS	3
-
-struct fp_sensor {
-	struct regulator *vdd;
-	struct gpio_desc *reset;
-};
-
-static struct fp_sensor fp_sensor;
-static bool fp_sensor_driver_registered;
-
 static struct kobject *fp_probe_kobj;
 static struct qcomtee *fp_probe_qc;
 static DEFINE_MUTEX(fp_probe_lock);
@@ -340,110 +315,6 @@ static int fp_read_ta(const char *path, size_t max_size, void **buf, size_t *len
 out:
 	fput(f);
 	return ret;
-}
-
-/* vreg_setup(..., 1) with the shipped ldo-config: set the voltage, then enable. */
-static int fp_sensor_rail_on(void)
-{
-	int ret;
-
-	ret = regulator_set_voltage(fp_sensor.vdd, FP_L14B_UV, FP_L14B_UV);
-	if (ret) {
-		pr_err("fp-stage3g: L14B %d uV refused: %d\n", FP_L14B_UV, ret);
-		return ret;
-	}
-
-	ret = regulator_enable(fp_sensor.vdd);
-	if (ret) {
-		pr_err("fp-stage3g: L14B enable failed: %d\n", ret);
-		return ret;
-	}
-
-	return 0;
-}
-
-/* FP_IOC_ENABLE_POWER (0x4f07) then FP_IOC_RESET (0x4f02), the stock HAL's startup order. */
-static int fp_sensor_power_on(void)
-{
-	int ret;
-
-	if (!fp_sensor.vdd || !fp_sensor.reset)
-		return -ENODEV;
-
-	ret = fp_sensor_rail_on();
-	if (ret)
-		return ret;
-	msleep(FP_RAIL_SETTLE_MS);
-
-	/* Active low: logical 1 is physical low, the line's shipped state. */
-	gpiod_set_value_cansleep(fp_sensor.reset, 1);
-	usleep_range(FP_RESET_LOW_US, FP_RESET_LOW_US + 100);
-	gpiod_set_value_cansleep(fp_sensor.reset, 0);
-	usleep_range(FP_RESET_SETTLE_US, FP_RESET_SETTLE_US + 1000);
-
-	pr_info("fp-stage3g: sensor powered: L14B %d uV on %d ms, reset low %d ms, settle %d ms\n",
-		FP_L14B_UV, FP_RAIL_SETTLE_MS, FP_RESET_LOW_US / 1000,
-		FP_RESET_SETTLE_US / 1000);
-
-	return 0;
-}
-
-/*
- * FP_IOC_POWER_RESET (0x4f11), which the stock HAL issues immediately before the 408-byte block send: assert
- * reset, rail off for fp_power_off's 30 ms + 50 ms, rail on + 30 ms, 10 ms, release reset, 3 ms.
- */
-static int fp_sensor_power_reset(void)
-{
-	int ret;
-
-	if (!fp_sensor.vdd || !fp_sensor.reset)
-		return -ENODEV;
-
-	gpiod_set_value_cansleep(fp_sensor.reset, 1);
-	ret = regulator_disable(fp_sensor.vdd);
-	if (ret) {
-		pr_err("fp-stage3g: L14B disable failed: %d\n", ret);
-		return ret;
-	}
-	msleep(FP_RAIL_SETTLE_MS);
-	msleep(FP_RAIL_OFF_MS);
-
-	ret = fp_sensor_rail_on();
-	if (ret)
-		return ret;
-	msleep(FP_RAIL_SETTLE_MS);
-	msleep(FP_POST_POWER_ON_MS);
-
-	gpiod_set_value_cansleep(fp_sensor.reset, 0);
-	msleep(FP_RESET_RELEASE_MS);
-
-	pr_info("fp-stage3g: power reset: reset low, L14B off %d+%d ms, on %d+%d ms, reset high, %d ms\n",
-		FP_RAIL_SETTLE_MS, FP_RAIL_OFF_MS, FP_RAIL_SETTLE_MS,
-		FP_POST_POWER_ON_MS, FP_RESET_RELEASE_MS);
-
-	return 0;
-}
-
-/* FP_IOC_DISABLE_POWER (0x4f08): assert reset, disable L14B, 30 ms settle; used after mode 10 ends. */
-static int fp_sensor_power_off(void)
-{
-	int ret;
-
-	if (!fp_sensor.vdd || !fp_sensor.reset)
-		return -ENODEV;
-
-	gpiod_set_value_cansleep(fp_sensor.reset, 1);
-	if (!regulator_is_enabled(fp_sensor.vdd))
-		return 0;
-	ret = regulator_disable(fp_sensor.vdd);
-	if (ret) {
-		pr_err("fp-stage3g: L14B disable failed: %d\n", ret);
-		return ret;
-	}
-	msleep(FP_RAIL_SETTLE_MS);
-	pr_info("fp-stage3g: sensor powered off: reset low, L14B disabled\n");
-
-	return 0;
 }
 
 /* Open UID 122: root op 5 (client env), then client env op 0. */
@@ -2945,74 +2816,8 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 static struct kobj_attribute fp_probe_attr = __ATTR(probe, 0200, NULL, fp_probe_store);
 
-static int fp_sensor_probe(struct platform_device *pdev)
-{
-	struct device *dev = &pdev->dev;
-	int ret;
-
-	if (fp_sensor.vdd)
-		return -EBUSY;
-
-	fp_sensor.vdd = devm_regulator_get(dev, "vdd");
-	if (IS_ERR(fp_sensor.vdd)) {
-		ret = PTR_ERR(fp_sensor.vdd);
-		fp_sensor.vdd = NULL;
-		return ret;
-	}
-
-	/*
-	 * GPIO_ACTIVE_LOW: GPIOD_OUT_HIGH holds the line physically low, the
-	 * state the shipped pinctrl leaves it in, so the sensor stays in reset
-	 * until the write pulses it.
-	 */
-	fp_sensor.reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-	if (IS_ERR(fp_sensor.reset)) {
-		ret = PTR_ERR(fp_sensor.reset);
-		fp_sensor.reset = NULL;
-		fp_sensor.vdd = NULL;
-		return ret;
-	}
-
-	dev_info(dev, "stage-3 power/reset ready (L14B %d uV, reset gpio)\n",
-		 FP_L14B_UV);
-
-	return 0;
-}
-
-static void fp_sensor_remove(struct platform_device *pdev)
-{
-	fp_sensor.vdd = NULL;
-	fp_sensor.reset = NULL;
-}
-
-static const struct of_device_id fp_sensor_of_match[] = {
-	{ .compatible = "oplus,fp_spi" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, fp_sensor_of_match);
-
-static struct platform_driver fp_sensor_driver = {
-	.probe = fp_sensor_probe,
-	.remove = fp_sensor_remove,
-	.driver = {
-		.name = "oplus-fp-spi",
-		.of_match_table = fp_sensor_of_match,
-	},
-};
-
 void qcomtee_fp_probe_init(struct qcomtee *qc)
 {
-	int ret;
-
-	if (!fp_sensor_driver_registered) {
-		ret = platform_driver_register(&fp_sensor_driver);
-		if (ret)
-			pr_err("fp-stage3g: sensor driver registration failed: %d\n",
-			       ret);
-		else
-			fp_sensor_driver_registered = true;
-	}
-
 	fp_probe_qc = qc;
 	fp_probe_kobj = kobject_create_and_add("fp_probe", kernel_kobj);
 	if (!fp_probe_kobj) {
@@ -3038,9 +2843,5 @@ void qcomtee_fp_probe_exit(void)
 	if (fp_probe_kobj) {
 		kobject_put(fp_probe_kobj);
 		fp_probe_kobj = NULL;
-	}
-	if (fp_sensor_driver_registered) {
-		platform_driver_unregister(&fp_sensor_driver);
-		fp_sensor_driver_registered = false;
 	}
 }
