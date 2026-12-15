@@ -163,6 +163,12 @@
 #define FP_CMD_GET_FEATURE_LEN		0xa0
 #define FP_CMD_ENROLL_IMAGE		2008
 #define FP_CMD_ENROLL_IMAGE_LEN		0xb0
+/*
+ * SAVE_ENROLL_TEMPLATE (2009, F0825): 128 B zero payload + the stock 61,440 B extra. TA 0xaf1c checks
+ * len == 0x80 and saves the in-memory enrol template plus global_finger.db (which 2018 enumerates).
+ */
+#define FP_CMD_SAVE_ENROLL_TEMPLATE	2009
+#define FP_CMD_SAVE_ENROLL_TEMPLATE_LEN	0x80
 #define FP_CMD_ENROLL_FINISH		2102
 #define FP_CMD_ENROLL_FINISH_LEN	0x30
 #define FP_HMACKEY_OFF			0x30
@@ -1722,7 +1728,8 @@ static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app,
 
 	/* One cycle per touch; a still finger yields no progress and each line says so. */
 	for (i = 0; i < touches; i++) {
-		int s2007, s2004, s2003, s2008;
+		int s2007, s2004, s2003, s2008, s2009 = -1;
+		bool done;
 
 		memset(reply, 0, sizeof(reply));
 		ret = fp_request(qc, app, "ENROLL_DOWN(2007)", FP_CMD_ENROLL_DOWN,
@@ -1744,15 +1751,29 @@ static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app,
 				 FP_CMD_ENROLL_IMAGE_LEN, FP_EXTRA_LEN, true,
 				 NULL, NULL, reply, sizeof(reply));
 		s2008 = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-		fp_request(qc, app, "GET_DCSINFO(2022)", FP_CMD_GET_DCSINFO,
-			   FP_CMD_GET_DCSINFO_LEN, FP_EXTRA_LEN, false, NULL, NULL,
-			   reply, sizeof(reply));
-		fp_request(qc, app, "ENROLL_FINISH(2102)", FP_CMD_ENROLL_FINISH,
-			   FP_CMD_ENROLL_FINISH_LEN, FP_EXTRA_LEN, false, NULL, NULL,
-			   reply, sizeof(reply));
+		done = stop_done && fp_enrol_done;
+		if (done) {
+			/* Stock order on the final touch: 2008 remain=0 -> 2009 -> 2018. */
+			memset(reply, 0, sizeof(reply));
+			ret = fp_request(qc, app, "SAVE_ENROLL_TEMPLATE(2009)",
+					 FP_CMD_SAVE_ENROLL_TEMPLATE,
+					 FP_CMD_SAVE_ENROLL_TEMPLATE_LEN,
+					 FP_EXTRA_LEN, true, NULL, NULL,
+					 reply, sizeof(reply));
+			s2009 = ret ? ret : (int)fp_rd32(reply + FP_QUERY_RESULT);
+		} else {
+			fp_request(qc, app, "GET_DCSINFO(2022)", FP_CMD_GET_DCSINFO,
+				   FP_CMD_GET_DCSINFO_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+				   reply, sizeof(reply));
+			fp_request(qc, app, "ENROLL_FINISH(2102)", FP_CMD_ENROLL_FINISH,
+				   FP_CMD_ENROLL_FINISH_LEN, FP_EXTRA_LEN, false, NULL, NULL,
+				   reply, sizeof(reply));
+		}
 		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
 			i + 1, s2007, s2004, s2003, s2008);
-		if (stop_done && fp_enrol_done) {
+		if (done) {
+			pr_info("fp-stage3g: touch %d: SAVE_ENROLL_TEMPLATE(2009) ret=%d status=%d\n",
+				i + 1, ret, s2009);
 			pr_info("fp-stage3g: touch %d: 2008 TA log reports remain=0/100%%, stopping early\n",
 				i + 1);
 			break;
@@ -1766,7 +1787,7 @@ static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app,
 			 FP_CMD_ENUMERATE_LEN, FP_EXTRA_LEN, true, NULL, NULL,
 			 reply, sizeof(reply));
 	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
-	pr_info("fp-stage3g: ENUMERATE after the loop status %d count=%u id0=%u\n",
+	pr_info("fp-stage3g: ENUMERATE after the loop status %d count=%u fingerid=%u\n",
 		status, fp_rd32(reply + 0x80), fp_rd32(reply + 0x84));
 
 	return 0;
@@ -2621,7 +2642,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 8 = H19 (F0799): mode 6's exact setup and session, then the stock 2007/2004/2003/2008 cycle
 	 *     20 times with 2004/2003/2008 logging their TA extra, then 2022/2102 and one ENUMERATE.
 	 * 9 = Entry 48: mode 8's exact setup and session, loop up to 40 touches and stop early once the
-	 *     2008 TA log reports remain=0 or percentage=100, then 2022/2102 and one ENUMERATE.
+	 *     2008 TA log reports remain=0 or percentage=100, send SAVE_ENROLL_TEMPLATE(2009), then one
+	 *     ENUMERATE. Other touches still send 2022/2102.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
