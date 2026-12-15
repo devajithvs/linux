@@ -72,9 +72,14 @@
 #define PARAM_ID_HW_EP_MF_CFG	0x08001017
 #define PARAM_ID_HW_EP_FRAME_SIZE_FACTOR	0x08001018
 #define PARAM_ID_MFC_OUT_MEDIA_FMT	0x08001024
+#define PARAM_ID_I2S_INTF_CFG	0x08001019
 #define MODULE_IID_CODEC_DMA_SOURCE	0x43af
 #define MODULE_IID_MFC_0	0x465b
 #define MODULE_IID_MFC_1	0x41dd
+#define MODULE_IID_I2S_SINK	0x4023
+#define MODULE_IID_SH_4102	0x4102
+#define VOICE_SHARED_GRAPH_ID	22
+#define VOICE_SH_CFG_OFF	8192
 
 static const u32 voice_rx_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
@@ -82,6 +87,10 @@ static const u32 voice_rx_sg[] = {
 
 static const u32 voice_tx_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039,
+};
+
+static const u32 voice_sh_sg[] = {
+	0xb000016a, 0xb000002d, 0xb000002e,
 };
 
 struct q6apm_voice_mgmt {
@@ -154,6 +163,7 @@ struct q6apm_dai_rtd {
 	bool voice;
 	struct q6apm_voice vg;		/* playback: RX graph 20; capture: TX graph 21 */
 	struct q6apm_voice vg_rx;	/* capture paired TX: RX graph 20 */
+	struct q6apm_voice vg_sh;	/* stock shared 3-SG graph b000016a/2d/2e */
 };
 
 struct q6apm_dai_data {
@@ -306,6 +316,7 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		vg->result.status = 0;
 		if (data->payload_size >= sizeof(*rsp)) {
 			rsp = data->payload;
+			vg->handle = rsp->mem_map_handle;
 			info = idr_find(&vg->apm->graph_info_idr,
 					hdr->token & APM_MMAP_TOKEN_GID_MASK);
 			if (info)
@@ -321,6 +332,7 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		vg->result.status = result->status;
 		if (result->opcode == APM_CMD_SHARED_MEM_UNMAP_REGIONS &&
 		    !result->status) {
+			vg->handle = 0;
 			info = idr_find(&vg->apm->graph_info_idr,
 					hdr->token & APM_MMAP_TOKEN_GID_MASK);
 			if (info)
@@ -374,25 +386,21 @@ out:
 	return rc;
 }
 
-static int q6apm_voice_map(struct q6apm_voice *vg, u32 graph_id,
+static int q6apm_voice_map(struct q6apm_voice *vg, u32 token,
 			   dma_addr_t addr, size_t sz)
 {
-	struct audioreach_graph_info *info;
 	struct apm_shared_map_region_payload *mregions;
 	struct apm_cmd_shared_mem_map_regions *cmd;
 	int payload_size = sizeof(*cmd) + sizeof(*mregions);
 	struct gpr_pkt *pkt;
 	int ret;
 
-	info = idr_find(&vg->apm->graph_info_idr, graph_id);
-	if (!info)
-		return -ENODEV;
-	if (info->mem_map_handle)
+	if (vg->handle)
 		return 0;
 
 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size,
 					   APM_CMD_SHARED_MEM_MAP_REGIONS,
-					   graph_id);
+					   token);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -410,27 +418,23 @@ static int q6apm_voice_map(struct q6apm_voice *vg, u32 graph_id,
 	return ret;
 }
 
-static int q6apm_voice_unmap(struct q6apm_voice *vg, u32 graph_id)
+static int q6apm_voice_unmap(struct q6apm_voice *vg, u32 token)
 {
-	struct audioreach_graph_info *info;
 	struct apm_cmd_shared_mem_unmap_regions *cmd;
 	struct gpr_pkt *pkt;
 	int ret;
 
-	info = idr_find(&vg->apm->graph_info_idr, graph_id);
-	if (!info)
-		return -ENODEV;
-	if (!info->mem_map_handle)
+	if (!vg->handle)
 		return 0;
 
 	pkt = audioreach_alloc_apm_cmd_pkt(sizeof(*cmd),
 					   APM_CMD_SHARED_MEM_UNMAP_REGIONS,
-					   graph_id);
+					   token);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
 	cmd = (void *)pkt + GPR_HDR_SIZE;
-	cmd->mem_map_handle = info->mem_map_handle;
+	cmd->mem_map_handle = vg->handle;
 
 	ret = q6apm_voice_send_sync(vg, pkt, 0);
 	kfree(pkt);
@@ -550,7 +554,6 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 	size_t cfg_len = capture ? VG_TX_OPEN_CFG_LEN : VG_OPEN_CFG_LEN;
 	size_t cfg_off = capture ? VOICE_TX_CFG_OFF : VOICE_CFG_OFF;
 	const char *side = capture ? "TX" : "RX";
-	struct audioreach_graph_info *info;
 	int ret;
 
 	vg->buf = dma_alloc_coherent(dev, VOICE_MAP_SIZE, &vg->phys, GFP_KERNEL);
@@ -579,12 +582,6 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 	if (ret)
 		goto err_free_port;
 
-	info = idr_find(&apm->graph_info_idr, graph_id);
-	if (!info) {
-		ret = -ENODEV;
-		goto err_unmap;
-	}
-	vg->handle = info->mem_map_handle;
 	dev_info(dev, "voice: %s map graph %d handle %#x addr %pad\n",
 		 side, graph_id, vg->handle, &vg->addr);
 
@@ -616,6 +613,140 @@ err_free_port:
 err_free:
 	dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
 	vg->buf = NULL;
+	return ret;
+}
+
+static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
+				  u32 iid, u32 pid, const u32 *val, u32 nwords)
+{
+	u32 psize = ALIGN(APM_MODULE_PARAM_DATA_SIZE + nwords * sizeof(u32), 8);
+	struct apm_module_param_data *pd;
+	struct gpr_pkt *pkt;
+	int ret;
+
+	pkt = audioreach_alloc_apm_cmd_pkt(psize, APM_CMD_SET_CFG, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	pkt->hdr.dest_port = iid;
+	pd = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	pd->module_instance_id = iid;
+	pd->param_id = pid;
+	pd->param_size = nwords * sizeof(u32);
+	pd->error_code = 0;
+	memcpy(pd + 1, val, nwords * sizeof(u32));
+
+	ret = q6apm_voice_send_sync(vg, pkt, 0);
+	kfree(pkt);
+	dev_info(dev, "voice: SH module %#x param %#x status %d\n",
+		 iid, pid, ret);
+	return ret;
+}
+
+static void q6apm_voice_shared_teardown(struct device *dev,
+					struct q6apm_voice *vg)
+{
+	int ret;
+
+	if (vg->open)
+		q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_STOP,
+				 voice_sh_sg, ARRAY_SIZE(voice_sh_sg));
+	if (vg->buf && vg->port) {
+		ret = q6apm_voice_unmap(vg, VOICE_SHARED_GRAPH_ID);
+		dev_info(dev, "voice: SH unmap status %d\n", ret);
+	}
+	if (vg->open) {
+		q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_CLOSE,
+				 voice_sh_sg, ARRAY_SIZE(voice_sh_sg));
+		vg->open = false;
+	}
+	if (vg->buf) {
+		dma_free_coherent(dev, VOICE_MAP_SIZE, vg->buf, vg->phys);
+		vg->buf = NULL;
+	}
+	if (vg->port) {
+		gpr_free_port(vg->port);
+		vg->port = NULL;
+	}
+}
+
+static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
+				    struct q6apm_dai_data *pdata,
+				    struct q6apm_voice *vg)
+{
+	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
+	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
+	int ret;
+
+	vg->buf = dma_alloc_coherent(dev, VOICE_MAP_SIZE, &vg->phys, GFP_KERNEL);
+	if (!vg->buf)
+		return -ENOMEM;
+
+	vg->addr = vg->phys;
+	if (pdata->sid >= 0)
+		vg->addr |= (dma_addr_t)pdata->sid << 32;
+
+	vg->apm = apm;
+	vg->dev = dev;
+	init_waitqueue_head(&vg->wait);
+	mutex_init(&vg->lock);
+	vg->port = gpr_alloc_port(apm->gdev, dev, q6apm_voice_callback, vg);
+	if (IS_ERR(vg->port)) {
+		ret = PTR_ERR(vg->port);
+		vg->port = NULL;
+		goto err;
+	}
+	dev_info(dev, "voice: SH GPR src port %#x\n", vg->port->id);
+
+	ret = q6apm_voice_map(vg, VOICE_SHARED_GRAPH_ID, vg->addr,
+			      VOICE_MAP_SIZE);
+	if (ret)
+		goto err;
+	dev_info(dev, "voice: SH map handle %#x addr %pad\n", vg->handle,
+		 &vg->addr);
+
+	memcpy(vg->buf, vg_sh_open_spf, VG_SH_OPEN_SPF_LEN);
+	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_GRAPH_OPEN, vg->addr,
+				   vg->handle, VG_SH_OPEN_SPF_LEN);
+	dev_info(dev, "voice: SH GRAPH_OPEN %u B status %d\n",
+		 VG_SH_OPEN_SPF_LEN, ret);
+	if (ret)
+		goto err;
+	vg->open = true;
+
+	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_open_cfg_spf,
+	       VG_SH_OPEN_CFG_SPF_LEN);
+	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+				   vg->addr + VOICE_SH_CFG_OFF, vg->handle,
+				   VG_SH_OPEN_CFG_SPF_LEN);
+	dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
+		 VG_SH_OPEN_CFG_SPF_LEN, ret);
+	if (ret)
+		goto err;
+
+	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_I2S_SINK,
+				     PARAM_ID_HW_EP_MF_CFG, i2s_mf, 3);
+	if (ret)
+		goto err;
+	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_I2S_SINK,
+				     PARAM_ID_I2S_INTF_CFG, i2s_cfg, 3);
+	if (ret)
+		goto err;
+	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_SH_4102,
+				     PARAM_ID_MFC_OUT_MEDIA_FMT, mfc_out, 3);
+	if (ret)
+		goto err;
+
+	ret = q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_START,
+			       voice_sh_sg, ARRAY_SIZE(voice_sh_sg));
+	dev_info(dev, "voice: SH GRAPH_START status %d\n", ret);
+	if (ret)
+		goto err;
+	return 0;
+
+err:
+	q6apm_voice_shared_teardown(dev, vg);
 	return ret;
 }
 
@@ -791,6 +922,9 @@ static int q6apm_voice_rx_start(struct snd_soc_component *component,
 	if (!pdata || !apm)
 		return -EINVAL;
 
+	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh);
+	if (ret)
+		goto err;
 	ret = q6apm_voice_open_graph(dev, apm, pdata, vg,
 				     VOICE_DAI_ID_PLAYBACK, false);
 	if (ret)
@@ -820,6 +954,7 @@ static int q6apm_voice_rx_start(struct snd_soc_component *component,
 
 err:
 	q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, vg, false);
+	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
 	return ret;
 }
 
@@ -838,6 +973,14 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	apm = dev_get_drvdata(dev->parent);
 	if (!pdata || !apm)
 		return -EINVAL;
+
+	/* Stock opens and starts the shared 3-SG graph (b000016a,b000002d,
+	 * b000002e) first; its modules 0x4612/0x4614 are connection endpoints
+	 * of the RX and TX voice graphs (F0845/F0848).
+	 */
+	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh);
+	if (ret)
+		goto err;
 
 	/* Stock paired order: open RX graph 20 and register its VCPM tables,
 	 * then open TX graph 21 and register its VCPM tables, before any VSID
@@ -907,6 +1050,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 err:
 	q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, rx, false);
 	q6apm_voice_teardown(dev, VOICE_DAI_ID_CAPTURE, tx, true);
+	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
 	return ret;
 }
 
@@ -934,6 +1078,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 	} else {
 		q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, &prtd->vg, false);
 	}
+	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
 }
 
 static int q6apm_dai_prepare(struct snd_soc_component *component,
