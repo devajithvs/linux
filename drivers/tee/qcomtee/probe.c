@@ -169,6 +169,15 @@
  */
 #define FP_CMD_SAVE_ENROLL_TEMPLATE	2009
 #define FP_CMD_SAVE_ENROLL_TEMPLATE_LEN	0x80
+/* AUTHENTICATE (mode 10, F0827 §4): stock HAL wire lengths and fields. */
+#define FP_CMD_AUTHENTICATE		2012
+#define FP_CMD_AUTHENTICATE_LEN		0x88
+#define FP_CMD_AUTHENTICATE_DOWN	2013
+#define FP_CMD_AUTHENTICATE_DOWN_LEN	0xa0
+#define FP_CMD_AUTHENTICATE_COMPARE	2014
+#define FP_CMD_AUTHENTICATE_COMPARE_LEN	0xf0
+#define FP_CMD_AUTHENTICATE_FINISH	2016
+#define FP_CMD_AUTHENTICATE_FINISH_LEN	0x78
 #define FP_CMD_ENROLL_FINISH		2102
 #define FP_CMD_ENROLL_FINISH_LEN	0x30
 #define FP_HMACKEY_OFF			0x30
@@ -251,6 +260,8 @@ static bool fp_attempted;
 static bool fp_enrol_done;
 static struct qcomtee_object *fp_spi_app;
 static struct qcomtee_object *fp_jv_region;
+/* The live uff_jv command object, kept so a following mode 10 reuses the same TA session. */
+static struct qcomtee_object *fp_live_app;
 
 static u32 fp_rd32(const void *p)
 {
@@ -1712,6 +1723,114 @@ static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
 	memcpy(tok + FP_TOKEN_HMAC_OFF, t->hmac, sizeof(t->hmac));
 }
 
+struct fp_auth {
+	u32 gid;
+	u64 operation_id;
+	u8 auth_type;
+	u32 finger_id;
+};
+
+/* 2012 AUTHENTICATE: +0x30 u32 gid, +0x38 u64 operation_id, +0x40 u8 auth_type. */
+static void fp_fill_auth_start(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_auth *a = arg;
+
+	if (len < FP_CMD_AUTHENTICATE_LEN)
+		return;
+	fp_wr32(buf + 0x30, a->gid);
+	put_unaligned(cpu_to_le64(a->operation_id), (__le64 *)(buf + 0x38));
+	buf[0x40] = a->auth_type;
+}
+
+/* 2013 AUTHENTICATE_DOWN: the HAL zeroes 160 B and sets +0x44 = 1. */
+static void fp_fill_auth_down(u8 *buf, u32 len, const void *arg)
+{
+	if (len < FP_CMD_AUTHENTICATE_DOWN_LEN)
+		return;
+	fp_wr32(buf + 0x44, 1);
+}
+
+/* 2014 AUTHENTICATE_COMPARE: +0x30 u32 finger_id (TA property 1009). */
+static void fp_fill_auth_compare(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_auth *a = arg;
+
+	if (len < FP_CMD_AUTHENTICATE_COMPARE_LEN)
+		return;
+	fp_wr32(buf + 0x30, a->finger_id);
+}
+
+/*
+ * Mode 10: the stock authenticate sequence 2012 AUTHENTICATE (0x88), 2013 AUTHENTICATE_DOWN
+ * (0xa0), 2014 AUTHENTICATE_COMPARE (0xf0) with the saved finger id, then 2016 AUTHENTICATE_FINISH
+ * (0x78 zero). The finger id comes from an ENUMERATE(2018) reply (+0x84) so the same trigger works
+ * after mode 9's live tmpfs save and on a fresh session. Every send dumps its request, reply and
+ * TA log lines from the stock 61,440-byte extra.
+ */
+static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
+{
+	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
+	struct fp_auth a = {
+		.gid = 0,
+		.operation_id = (u64)ktime_get_real_seconds(),
+		.auth_type = 2,
+	};
+	int ret, status;
+	u32 count;
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "ENUMERATE(2018) auth", FP_CMD_ENUMERATE,
+			 FP_CMD_ENUMERATE_LEN, FP_EXTRA_LEN, true, NULL, NULL,
+			 reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	count = fp_rd32(reply + 0x80);
+	a.finger_id = fp_rd32(reply + 0x84);
+	pr_info("fp-stage3g: AUTH ENUMERATE(2018) status %d count=%u fingerid=%u\n",
+		status, count, a.finger_id);
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "AUTHENTICATE(2012)", FP_CMD_AUTHENTICATE,
+			 FP_CMD_AUTHENTICATE_LEN, FP_EXTRA_LEN, true,
+			 fp_fill_auth_start, &a, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTHENTICATE(2012) status=%d gid=%u op=%llu type=%u\n",
+		status, a.gid, a.operation_id, a.auth_type);
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "AUTHENTICATE_DOWN(2013)",
+			 FP_CMD_AUTHENTICATE_DOWN, FP_CMD_AUTHENTICATE_DOWN_LEN,
+			 FP_EXTRA_LEN, true, fp_fill_auth_down, NULL,
+			 reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTHENTICATE_DOWN(2013) status=%d\n", status);
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "AUTHENTICATE_COMPARE(2014)",
+			 FP_CMD_AUTHENTICATE_COMPARE,
+			 FP_CMD_AUTHENTICATE_COMPARE_LEN, FP_EXTRA_LEN, true,
+			 fp_fill_auth_compare, &a, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTHENTICATE_COMPARE(2014) status=%d fingerid=%u\n",
+		status, a.finger_id);
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "AUTHENTICATE_FINISH(2016)",
+			 FP_CMD_AUTHENTICATE_FINISH,
+			 FP_CMD_AUTHENTICATE_FINISH_LEN, FP_EXTRA_LEN, true,
+			 NULL, NULL, reply, sizeof(reply));
+	status = ret ? -1 : (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTHENTICATE_FINISH(2016) status=%d\n", status);
+	return ret;
+}
+
 /*
  * H19: the stock per-touch enrolment cycle, 2007 ENROLL_DOWN, 2004 CAPTURE_IMG, 2003 GET_FEATURE,
  * 2008 ENROLL_IMAGE and then 2022 GET_DCSINFO / 2102 ENROLL_FINISH, 20 times at the stock HAL's ~2 s
@@ -2003,7 +2122,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
  */
 static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
 			     bool empty_key_retry, int enrol_touches,
-			     bool stop_done)
+			     bool stop_done, bool auth_after)
 {
 	static const struct {
 		u32 cmd, len;
@@ -2093,6 +2212,10 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
 		pr_err("fp-stage3g: H9 no 2020 token accepted; 108 is the HMAC check\n");
 		return -EIO;
 	}
+
+	/* Mode 10 (F0827): authenticate a saved template after the accepted session token. */
+	if (auth_after)
+		return fp_auth_cycle(qc, app);
 
 	/* H19/mode 9: go straight into the stock cycle; its first 2007 is the one after 2006. */
 	if (enrol_touches)
@@ -2432,6 +2555,14 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 
 	mutex_lock(&fp_probe_lock);
 
+	/* Mode 10 after mode 9: reuse the live TA session and its saved template. */
+	if (mode == 10 && fp_live_app != NULL_QCOMTEE_OBJECT) {
+		pr_info("fp-stage3g: mode 10 reuses the live session\n");
+		ret = fp_auth_cycle(qc, fp_live_app);
+		mutex_unlock(&fp_probe_lock);
+		return ret;
+	}
+
 	if (fp_attempted) {
 		pr_info("fp-stage3g: refused: the boot's one load was already attempted\n");
 		mutex_unlock(&fp_probe_lock);
@@ -2544,6 +2675,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 			       FP_JV_FALLBACK_NAME, ret);
 	}
 	jv_app = jv_started != NULL_QCOMTEE_OBJECT ? jv_started : fp_jv_region;
+	fp_live_app = jv_app;
 	pr_info("fp-stage3g: uff_jv command handle=%s object=%#lx\n",
 		jv_started != NULL_QCOMTEE_OBJECT ? "start" : "load",
 		jv_app->info.qtee_id);
@@ -2644,6 +2776,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 9 = Entry 48: mode 8's exact setup and session, loop up to 40 touches and stop early once the
 	 *     2008 TA log reports remain=0 or percentage=100, send SAVE_ENROLL_TEMPLATE(2009), then one
 	 *     ENUMERATE. Other touches still send 2022/2102.
+	 * 10 = F0827/F0830: authenticate 2012/2013/2014/2016 with the finger id from ENUMERATE(2018);
+	 *     when mode 9 already ran in this boot it reuses the live TA session.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
@@ -2651,7 +2785,10 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		else
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
-	if (mode >= 2 && mode <= 9) {
+	if (mode == 10) {
+		ret = fp_session_no2020(qc, jv_app, false, 0, false, true);
+		pr_info("fp-stage3g: auth session mode 10 -> %d\n", ret);
+	} else if (mode >= 2 && mode <= 9) {
 		if (mode == 5 && have_km) {
 			ret = fp_session_token(qc, jv_app, false, km_keys[0],
 					       have_shared ? km_shared : NULL);
@@ -2660,7 +2797,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 			ret = fp_session_no2020(qc, jv_app,
 						mode == 6 || mode >= 8,
 						mode >= 8 ? (mode == 9 ? 40 : 20) : 0,
-						mode == 9);
+						mode == 9, false);
 			pr_info("fp-stage3g: token session mode %d -> %d\n",
 				mode, ret);
 		} else {
@@ -2677,7 +2814,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 
 out:
 	kfree(init_pkt);
-	if (jv_started != NULL_QCOMTEE_OBJECT)
+	if (jv_started != NULL_QCOMTEE_OBJECT && fp_live_app != jv_started)
 		qcomtee_object_put(jv_started);
 	if (spi_started != NULL_QCOMTEE_OBJECT)
 		qcomtee_object_put(spi_started);
@@ -2699,7 +2836,9 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '9')
+	if (count >= 2 && buf[0] == '1' && buf[1] == '0')
+		mode = 10;
+	else if (buf[0] >= '1' && buf[0] <= '9')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
@@ -2794,6 +2933,9 @@ void qcomtee_fp_probe_exit(void)
 {
 	qcomtee_object_put(fp_spi_app);
 	fp_spi_app = NULL_QCOMTEE_OBJECT;
+	if (fp_live_app != NULL_QCOMTEE_OBJECT && fp_live_app != fp_jv_region)
+		qcomtee_object_put(fp_live_app);
+	fp_live_app = NULL_QCOMTEE_OBJECT;
 	qcomtee_object_put(fp_jv_region);
 	fp_jv_region = NULL_QCOMTEE_OBJECT;
 	if (fp_probe_kobj) {
