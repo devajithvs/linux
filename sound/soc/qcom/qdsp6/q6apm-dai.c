@@ -61,6 +61,10 @@
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
+#define VCPM_PARAM_ID_CAL_KEYS	0x0800116b
+#define VCPM_CAL_KEY_ID_VOLUME_LEVEL	0x08001166
+#define VCPM_CAL_KEY_ID_BWE	0x08001167
+#define VCPM_CAL_KEY_ID_VOL_BOOST	0x080011b6
 #define VOICEMMODE1		0x11c05000
 #define PARAM_ID_I2S_INTF_CFG	0x08001019
 #define PARAM_ID_CODEC_DMA_INTF_CFG	0x08001063
@@ -345,7 +349,8 @@ static int q6apm_voice_vcpm_vsid(struct q6apm *apm, struct device *dev,
 		w[8] = 8;
 		w[9] = 0;
 		w[10] = VOICEMMODE1;
-		w[11] = 1;
+		/* Stock getDeviceChannelInfo() reads 2 from the voice-dmic-ef device attr. */
+		w[11] = 2;
 		nwords = 12;
 	}
 
@@ -488,6 +493,22 @@ static int q6apm_voice_start(struct snd_soc_component *component,
 					   MODULE_IID_I2S_SINK,
 					   PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
 					   fs_factor, ARRAY_SIZE(fs_factor));
+		if (ret)
+			goto err_close;
+	}
+
+	if (capture) {
+		const u32 cal_keys[8] = {
+			VOICEMMODE1, 3,
+			VCPM_CAL_KEY_ID_VOLUME_LEVEL, 5,
+			VCPM_CAL_KEY_ID_VOL_BOOST, 0,
+			VCPM_CAL_KEY_ID_BWE, 0,
+		};
+
+		ret = q6apm_voice_ep_param(apm, dev, vg, cfg_off,
+					   VCPM_MODULE_INSTANCE_ID,
+					   VCPM_PARAM_ID_CAL_KEYS,
+					   cal_keys, ARRAY_SIZE(cal_keys));
 		if (ret)
 			goto err_close;
 	}
