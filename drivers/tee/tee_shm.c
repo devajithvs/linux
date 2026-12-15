@@ -122,9 +122,10 @@ err_dev_put:
 }
 
 /**
- * tee_shm_alloc_user_buf() - Allocate shared memory for user space
+ * tee_shm_alloc_user_buf_flags() - Allocate shared memory for user space
  * @ctx:	Context that allocates the shared memory
  * @size:	Requested size of shared memory
+ * @flags:	%TEE_IOCTL_SHM_FLAG_* input flags
  *
  * Memory allocated as user space shared memory is automatically freed when
  * the TEE file pointer is closed. The primary usage of this function is
@@ -133,13 +134,19 @@ err_dev_put:
  *
  * @returns a pointer to 'struct tee_shm'
  */
-struct tee_shm *tee_shm_alloc_user_buf(struct tee_context *ctx, size_t size)
+struct tee_shm *tee_shm_alloc_user_buf_flags(struct tee_context *ctx,
+					     size_t size, u32 flags)
 {
-	u32 flags = TEE_SHM_DYNAMIC | TEE_SHM_POOL;
+	u32 shm_flags = TEE_SHM_DYNAMIC | TEE_SHM_POOL;
 	struct tee_device *teedev = ctx->teedev;
 	struct tee_shm *shm;
 	void *ret;
 	int id;
+
+	if (flags & ~TEE_IOCTL_SHM_FLAG_TZMEM)
+		return ERR_PTR(-EINVAL);
+	if (flags & TEE_IOCTL_SHM_FLAG_TZMEM)
+		shm_flags |= TEE_SHM_TZMEM;
 
 	mutex_lock(&teedev->mutex);
 	id = idr_alloc(&teedev->idr, NULL, 1, 0, GFP_KERNEL);
@@ -147,7 +154,7 @@ struct tee_shm *tee_shm_alloc_user_buf(struct tee_context *ctx, size_t size)
 	if (id < 0)
 		return ERR_PTR(id);
 
-	shm = shm_alloc_helper(ctx, size, PAGE_SIZE, flags, id);
+	shm = shm_alloc_helper(ctx, size, PAGE_SIZE, shm_flags, id);
 	if (IS_ERR(shm)) {
 		mutex_lock(&teedev->mutex);
 		idr_remove(&teedev->idr, id);
@@ -164,6 +171,11 @@ struct tee_shm *tee_shm_alloc_user_buf(struct tee_context *ctx, size_t size)
 	}
 
 	return shm;
+}
+
+struct tee_shm *tee_shm_alloc_user_buf(struct tee_context *ctx, size_t size)
+{
+	return tee_shm_alloc_user_buf_flags(ctx, size, 0);
 }
 
 /**

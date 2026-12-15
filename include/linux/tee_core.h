@@ -31,6 +31,7 @@
 #define TEE_SHM_DMA_BUF		BIT(4)	/* Memory with dma-buf handle */
 #define TEE_SHM_DMA_MEM		BIT(5)	/* Memory allocated with */
 					/* dma_alloc_pages() */
+#define TEE_SHM_TZMEM		BIT(6)	/* Memory from TrustZone allocator */
 
 #define TEE_DEVICE_FLAG_REGISTERED	0x1
 #define TEE_MAX_DEV_NAME_LEN		32

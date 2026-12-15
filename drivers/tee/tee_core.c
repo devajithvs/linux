@@ -262,11 +262,10 @@ static int tee_ioctl_shm_alloc(struct tee_context *ctx,
 	if (copy_from_user(&data, udata, sizeof(data)))
 		return -EFAULT;
 
-	/* Currently no input flags are supported */
-	if (data.flags)
+	if (data.flags & ~TEE_IOCTL_SHM_FLAG_TZMEM)
 		return -EINVAL;
 
-	shm = tee_shm_alloc_user_buf(ctx, data.size);
+	shm = tee_shm_alloc_user_buf_flags(ctx, data.size, data.flags);
 	if (IS_ERR(shm))
 		return PTR_ERR(shm);
 

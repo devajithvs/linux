@@ -92,13 +92,24 @@ struct tee_ioctl_version_data {
 				     struct tee_ioctl_version_data)
 
 /**
+ * define TEE_IOCTL_SHM_FLAG_TZMEM - Allocate shared memory from TrustZone
+ * memory.
+ *
+ * Requested as an input flag in tee_ioctl_shm_alloc_data.flags. The driver
+ * allocates physically contiguous memory suitable for a large memory object
+ * shared with the secure world (for qcomtee: 4 MiB aligned, below 4 GiB).
+ */
+#define TEE_IOCTL_SHM_FLAG_TZMEM	(1U << 0)
+
+/**
  * struct tee_ioctl_shm_alloc_data - Shared memory allocate argument
  * @size:	[in/out] Size of shared memory to allocate
  * @flags:	[in/out] Flags to/from allocation.
  * @id:		[out] Identifier of the shared memory
  *
- * The flags field should currently be zero as input. Updated by the call
- * with actual flags as defined by TEE_IOCTL_SHM_* above.
+ * The flags input accepts %TEE_IOCTL_SHM_FLAG_TZMEM; zero requests the
+ * driver's default shared memory allocation. Updated by the call with
+ * actual flags as defined by TEE_IOCTL_SHM_* above.
  * This structure is used as argument for TEE_IOC_SHM_ALLOC below.
  */
 struct tee_ioctl_shm_alloc_data {
