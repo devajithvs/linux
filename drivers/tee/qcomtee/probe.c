@@ -176,6 +176,8 @@
 #define FP_CMD_AUTHENTICATE_DOWN_LEN	0xa0
 #define FP_CMD_AUTHENTICATE_COMPARE	2014
 #define FP_CMD_AUTHENTICATE_COMPARE_LEN	0xf0
+#define FP_CMD_AUTHENTICATE_STUDY	2015
+#define FP_CMD_AUTHENTICATE_STUDY_LEN	0x80
 #define FP_CMD_AUTHENTICATE_FINISH	2016
 #define FP_CMD_AUTHENTICATE_FINISH_LEN	0x78
 #define FP_CMD_ENROLL_FINISH		2102
@@ -418,6 +420,28 @@ static int fp_sensor_power_reset(void)
 	pr_info("fp-stage3g: power reset: reset low, L14B off %d+%d ms, on %d+%d ms, reset high, %d ms\n",
 		FP_RAIL_SETTLE_MS, FP_RAIL_OFF_MS, FP_RAIL_SETTLE_MS,
 		FP_POST_POWER_ON_MS, FP_RESET_RELEASE_MS);
+
+	return 0;
+}
+
+/* FP_IOC_DISABLE_POWER (0x4f08): assert reset, disable L14B, 30 ms settle; used after mode 10 ends. */
+static int fp_sensor_power_off(void)
+{
+	int ret;
+
+	if (!fp_sensor.vdd || !fp_sensor.reset)
+		return -ENODEV;
+
+	gpiod_set_value_cansleep(fp_sensor.reset, 1);
+	if (!regulator_is_enabled(fp_sensor.vdd))
+		return 0;
+	ret = regulator_disable(fp_sensor.vdd);
+	if (ret) {
+		pr_err("fp-stage3g: L14B disable failed: %d\n", ret);
+		return ret;
+	}
+	msleep(FP_RAIL_SETTLE_MS);
+	pr_info("fp-stage3g: sensor powered off: reset low, L14B disabled\n");
 
 	return 0;
 }
@@ -1727,7 +1751,8 @@ struct fp_auth {
 	u32 gid;
 	u64 operation_id;
 	u8 auth_type;
-	u32 finger_id;
+	u32 retry_index;
+	u32 study_finger_id;
 };
 
 /* 2012 AUTHENTICATE: +0x30 u32 gid, +0x38 u64 operation_id, +0x40 u8 auth_type. */
@@ -1750,22 +1775,50 @@ static void fp_fill_auth_down(u8 *buf, u32 len, const void *arg)
 	fp_wr32(buf + 0x44, 1);
 }
 
-/* 2014 AUTHENTICATE_COMPARE: +0x30 u32 finger_id (TA property 1009). */
+/*
+ * 2004 CAPTURE_IMG and 2003 GET_FEATURE on the auth path (HAL OpticalCore 0x87874 / 0x88038):
+ * +0x30 is the retry index and +0x34 the capture mode, 3 in the stock authenticate gate (the flow
+ * calls both with mode 3 and retry index 0 on the first attempt).
+ */
+static void fp_fill_auth_capture(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_auth *a = arg;
+
+	if (len < 0x38)
+		return;
+	fp_wr32(buf + 0x30, a->retry_index);
+	fp_wr32(buf + 0x34, 3);
+}
+
+/* 2014 AUTHENTICATE_COMPARE: +0x30 u32 retry index (TA property 1009, HAL 0x882ec), not a finger id. */
 static void fp_fill_auth_compare(u8 *buf, u32 len, const void *arg)
 {
 	const struct fp_auth *a = arg;
 
 	if (len < FP_CMD_AUTHENTICATE_COMPARE_LEN)
 		return;
-	fp_wr32(buf + 0x30, a->finger_id);
+	fp_wr32(buf + 0x30, a->retry_index);
+}
+
+/* 2015 AUTHENTICATE_STUDY: +0x50 u32 finger id the 2014 match returned (HAL 0x8860c). */
+static void fp_fill_auth_study(u8 *buf, u32 len, const void *arg)
+{
+	const struct fp_auth *a = arg;
+
+	if (len < FP_CMD_AUTHENTICATE_STUDY_LEN)
+		return;
+	fp_wr32(buf + 0x50, a->study_finger_id);
 }
 
 /*
- * Mode 10: the stock authenticate sequence 2012 AUTHENTICATE (0x88), 2013 AUTHENTICATE_DOWN
- * (0xa0), 2014 AUTHENTICATE_COMPARE (0xf0) with the saved finger id, then 2016 AUTHENTICATE_FINISH
- * (0x78 zero). The finger id comes from an ENUMERATE(2018) reply (+0x84) so the same trigger works
- * after mode 9's live tmpfs save and on a fresh session. Every send dumps its request, reply and
- * TA log lines from the stock 61,440-byte extra.
+ * Mode 10 (F0831): the stock HAL OpticalCore authenticate sequence. 2012 AUTHENTICATE (0x88) runs
+ * at authenticate start; touch-down 0x8e770 sends 2013 AUTHENTICATE_DOWN (0xa0), then the
+ * capture/feature pair 2004 CAPTURE_IMG (0xb8, mode 3, retry index 0) and 2003 GET_FEATURE (0xa0,
+ * mode 3, retry index 0), then 2014 AUTHENTICATE_COMPARE (0xf0, +0x30 retry index 0). The TA picks
+ * the enrolled finger from its template DB and returns +0x54 result_type, +0x58 value, +0x7c
+ * study_flag and +0x80 finger_id; on a clean match with study_flag 1 the HAL sends 2015
+ * AUTHENTICATE_STUDY (0x80, +0x50 finger_id), then always 2016 AUTHENTICATE_FINISH (0x78 zero).
+ * Without 2004/2003 the TA logs verify_info=nullptr or verify_info->pFeat=nullptr in 2014.
  */
 static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 {
@@ -1776,7 +1829,7 @@ static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 		.auth_type = 2,
 	};
 	int ret, status;
-	u32 count;
+	u32 count, finger_id, result_type, result_value, study_flag;
 
 	memset(reply, 0, sizeof(reply));
 	ret = fp_request(qc, app, "ENUMERATE(2018) auth", FP_CMD_ENUMERATE,
@@ -1786,9 +1839,8 @@ static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 		return ret;
 	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
 	count = fp_rd32(reply + 0x80);
-	a.finger_id = fp_rd32(reply + 0x84);
 	pr_info("fp-stage3g: AUTH ENUMERATE(2018) status %d count=%u fingerid=%u\n",
-		status, count, a.finger_id);
+		status, count, fp_rd32(reply + 0x84));
 
 	memset(reply, 0, sizeof(reply));
 	ret = fp_request(qc, app, "AUTHENTICATE(2012)", FP_CMD_AUTHENTICATE,
@@ -1810,6 +1862,27 @@ static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
 	pr_info("fp-stage3g: AUTHENTICATE_DOWN(2013) status=%d\n", status);
 
+	a.retry_index = 0;
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "CAPTURE_IMG(2004) auth", FP_CMD_CAPTURE_IMG,
+			 FP_CMD_CAPTURE_IMG_LEN, FP_EXTRA_LEN, true,
+			 fp_fill_auth_capture, &a, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTH CAPTURE_IMG(2004) status=%d mode=3 retry=%u\n",
+		status, a.retry_index);
+
+	memset(reply, 0, sizeof(reply));
+	ret = fp_request(qc, app, "GET_FEATURE(2003) auth", FP_CMD_GET_FEATURE,
+			 FP_CMD_GET_FEATURE_LEN, FP_EXTRA_LEN, true,
+			 fp_fill_auth_capture, &a, reply, sizeof(reply));
+	if (ret)
+		return ret;
+	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+	pr_info("fp-stage3g: AUTH GET_FEATURE(2003) status=%d mode=3 retry=%u\n",
+		status, a.retry_index);
+
 	memset(reply, 0, sizeof(reply));
 	ret = fp_request(qc, app, "AUTHENTICATE_COMPARE(2014)",
 			 FP_CMD_AUTHENTICATE_COMPARE,
@@ -1818,8 +1891,28 @@ static int fp_auth_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 	if (ret)
 		return ret;
 	status = (int)fp_rd32(reply + FP_QUERY_RESULT);
-	pr_info("fp-stage3g: AUTHENTICATE_COMPARE(2014) status=%d fingerid=%u\n",
-		status, a.finger_id);
+	result_type = fp_rd32(reply + 0x54);
+	result_value = fp_rd32(reply + 0x58);
+	study_flag = fp_rd32(reply + 0x7c);
+	finger_id = fp_rd32(reply + 0x80);
+	pr_info("fp-stage3g: AUTHENTICATE_COMPARE(2014) status=%d retry=%u result_type=%u value=%u fingerid=%u study_flag=%u\n",
+		status, a.retry_index, result_type, result_value, finger_id,
+		study_flag);
+
+	if (!result_type && finger_id && study_flag == 1) {
+		a.study_finger_id = finger_id;
+		memset(reply, 0, sizeof(reply));
+		ret = fp_request(qc, app, "AUTHENTICATE_STUDY(2015)",
+				 FP_CMD_AUTHENTICATE_STUDY,
+				 FP_CMD_AUTHENTICATE_STUDY_LEN, FP_EXTRA_LEN,
+				 true, fp_fill_auth_study, &a, reply,
+				 sizeof(reply));
+		if (ret)
+			return ret;
+		status = (int)fp_rd32(reply + FP_QUERY_RESULT);
+		pr_info("fp-stage3g: AUTHENTICATE_STUDY(2015) status=%d fingerid=%u\n",
+			status, a.study_finger_id);
+	}
 
 	memset(reply, 0, sizeof(reply));
 	ret = fp_request(qc, app, "AUTHENTICATE_FINISH(2016)",
@@ -2559,6 +2652,7 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	if (mode == 10 && fp_live_app != NULL_QCOMTEE_OBJECT) {
 		pr_info("fp-stage3g: mode 10 reuses the live session\n");
 		ret = fp_auth_cycle(qc, fp_live_app);
+		fp_sensor_power_off();
 		mutex_unlock(&fp_probe_lock);
 		return ret;
 	}
@@ -2776,7 +2870,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 9 = Entry 48: mode 8's exact setup and session, loop up to 40 touches and stop early once the
 	 *     2008 TA log reports remain=0 or percentage=100, send SAVE_ENROLL_TEMPLATE(2009), then one
 	 *     ENUMERATE. Other touches still send 2022/2102.
-	 * 10 = F0827/F0830: authenticate 2012/2013/2014/2016 with the finger id from ENUMERATE(2018);
+	 * 10 = F0827/F0830/F0831: authenticate 2012 -> 2013 -> 2004/2003 -> 2014 (retry index 0,
+	 *     TA reply fingerid/study_flag) -> 2015 when match+study -> 2016, then power the sensor off;
 	 *     when mode 9 already ran in this boot it reuses the live TA session.
 	 */
 	if (mode == 4) {
@@ -2813,6 +2908,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	}
 
 out:
+	if (mode == 10)
+		fp_sensor_power_off();
 	kfree(init_pkt);
 	if (jv_started != NULL_QCOMTEE_OBJECT && fp_live_app != jv_started)
 		qcomtee_object_put(jv_started);
