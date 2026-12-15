@@ -49,10 +49,10 @@
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
  * identity and memory-map plumbing.  Playback prepare opens the RX graph
  * (F0800); capture prepare runs the stock paired order from one trigger on
- * the one q6apm client: open RX graph 20 and register its VCPM tables, open
- * TX graph 21 and register its VCPM tables, then configure both (RX VSID +
- * CAL_KEYS, TX channel info), then prepare and start RX followed by TX
- * (F0826).
+ * the one q6apm client: open RX graph 20 (stock's exact 3,264 B four-SGID
+ * payload, F0848) and register its VCPM tables, open TX graph 21 and register
+ * its VCPM tables, then configure both (RX VSID + CAL_KEYS, TX channel info),
+ * then prepare and start RX followed by TX (F0826).
  */
 #define VOICE_DAI_ID_PLAYBACK	20
 #define VOICE_DAI_ID_CAPTURE	21
@@ -68,15 +68,16 @@
 #define VCPM_CAL_KEY_ID_BWE	0x08001167
 #define VCPM_CAL_KEY_ID_VOL_BOOST	0x080011b6
 #define VOICEMMODE1		0x11c05000
-#define PARAM_ID_I2S_INTF_CFG	0x08001019
 #define PARAM_ID_CODEC_DMA_INTF_CFG	0x08001063
 #define PARAM_ID_HW_EP_MF_CFG	0x08001017
 #define PARAM_ID_HW_EP_FRAME_SIZE_FACTOR	0x08001018
-#define MODULE_IID_I2S_SINK	0x4023
+#define PARAM_ID_MFC_OUT_MEDIA_FMT	0x08001024
 #define MODULE_IID_CODEC_DMA_SOURCE	0x43af
+#define MODULE_IID_MFC_0	0x465b
+#define MODULE_IID_MFC_1	0x41dd
 
 static const u32 voice_rx_sg[] = {
-	0xb000016a, 0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
+	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
 };
 
 static const u32 voice_tx_sg[] = {
@@ -690,8 +691,6 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 				    struct q6apm_voice *vg, size_t cfg_off,
 				    bool capture)
 {
-	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
-	const u32 hw_ep_mf[3] = { 48000, (2 << 16) | 32, 1 };
 	const u32 fs_factor[1] = { 1 };
 	int ret;
 
@@ -718,22 +717,29 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 		if (ret)
 			return ret;
 	} else {
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_I2S_SINK,
-					   PARAM_ID_I2S_INTF_CFG,
-					   i2s_cfg, ARRAY_SIZE(i2s_cfg));
-		if (ret)
-			return ret;
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_I2S_SINK,
-					   PARAM_ID_HW_EP_MF_CFG,
-					   hw_ep_mf, ARRAY_SIZE(hw_ep_mf));
-		if (ret)
-			return ret;
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_I2S_SINK,
-					   PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
-					   fs_factor, ARRAY_SIZE(fs_factor));
+		const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
+		u32 *w = (u32 *)((u8 *)vg->buf + cfg_off);
+
+		/* Stock's four-SGID RX graph configures modules 0x465b and
+		 * 0x41dd (0x08001024) in one 64 B SET_CFG (F0845).
+		 */
+		w[0] = MODULE_IID_MFC_0;
+		w[1] = PARAM_ID_MFC_OUT_MEDIA_FMT;
+		w[2] = sizeof(mfc_out);
+		w[3] = 0;
+		memcpy(&w[4], mfc_out, sizeof(mfc_out));
+		w[7] = 0;
+		w[8] = MODULE_IID_MFC_1;
+		w[9] = PARAM_ID_MFC_OUT_MEDIA_FMT;
+		w[10] = sizeof(mfc_out);
+		w[11] = 0;
+		memcpy(&w[12], mfc_out, sizeof(mfc_out));
+		w[15] = 0;
+
+		ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+					   vg->addr + cfg_off, vg->handle,
+					   16 * sizeof(u32));
+		dev_info(dev, "voice: RX endpoint SET_CFG 64 B status %d\n", ret);
 		if (ret)
 			return ret;
 	}
@@ -872,7 +878,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* Prepare and start RX (5 sub-graphs), then TX (3 sub-graphs). */
+	/* Prepare and start RX (4 sub-graphs), then TX (3 sub-graphs). */
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_PREPARE,
 			      voice_rx_sg, ARRAY_SIZE(voice_rx_sg),
 			      "RX GRAPH_PREPARE");
