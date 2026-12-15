@@ -241,6 +241,8 @@ static struct qcomtee *fp_probe_qc;
 static DEFINE_MUTEX(fp_probe_lock);
 /* The boot's single load attempt and the controllers it returned. */
 static bool fp_attempted;
+/* Mode 9's last ENROLL_IMAGE(2008) answer reported a complete template. */
+static bool fp_enrol_done;
 static struct qcomtee_object *fp_spi_app;
 static struct qcomtee_object *fp_jv_region;
 
@@ -705,6 +707,42 @@ static void fp_fill_ta_config_key(u8 *buf, u32 len, const void *arg)
 }
 
 /*
+ * Entry 48 (mode 9): the TA's 2008 ENROLL_IMAGE reply reports progress only in its TA log text
+ * ("ta_do_fp_enroll_image]remain=0" and "enroll_add_feature ... percentage=100, progress = 20/20").
+ * Scan the newline-separated text for either completion marker; the numeric check ignores a longer
+ * number that merely starts with the same digits.
+ */
+static bool fp_ta_log_enrol_done(const u8 *p, u32 len)
+{
+	static const struct {
+		const char *key;
+		const char *val;
+	} marks[] = {
+		{ "remain=", "0" },
+		{ "percentage=", "100" },
+		{ "progress = ", "20/20" },
+	};
+	u32 i, k, kl, vl;
+
+	for (i = 0; i < len && p[i]; i++) {
+		for (k = 0; k < ARRAY_SIZE(marks); k++) {
+			kl = strlen(marks[k].key);
+			vl = strlen(marks[k].val);
+			if (i + kl + vl > len)
+				continue;
+			if (i + kl + vl < len && p[i + kl + vl] >= '0' &&
+			    p[i + kl + vl] <= '9')
+				continue;
+			if (memcmp(p + i, marks[k].key, kl) ||
+			    memcmp(p + i + kl, marks[k].val, vl))
+				continue;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
  * The TA's own log lines land in the request's extra region at level != 0 (uff_jv tee_log, 0x62a4: the sink at
  * 0x6398 writes vsnprintf output at buf[used_len], followed by '\n' and a NUL; the global level is 1 at
  * 0x2fc098, the other object at 0x2fc100 is 2). The region is newline-separated and NUL-terminated, and its
@@ -856,6 +894,8 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 	}
 	u[6].o = mem;
 
+	if (cmd == FP_CMD_ENROLL_IMAGE)
+		fp_enrol_done = false;
 	ret = qcomtee_object_do_invoke(oic, app, FP_SEND_REQUEST_OP, u,
 				       &result);
 	pr_info("fp-stage3g: %s ret=%d result=%d status=%u payload_result=%d\n",
@@ -863,6 +903,8 @@ static int fp_request(struct qcomtee *qc, struct qcomtee_object *app,
 		(int)fp_rd32(buf + FP_QUERY_RESULT));
 	pr_info("fp-stage3g: %s reply header %*phN\n", tag,
 		(int)sizeof(rsp_out), rsp_out);
+	if (cmd == FP_CMD_ENROLL_IMAGE && dump && extra)
+		fp_enrol_done = fp_ta_log_enrol_done(buf + len, extra);
 	if (dump && extra)
 		fp_dump_ta_log(tag, buf + len, extra);
 
@@ -1672,13 +1714,14 @@ static void fp_fill_enrol(u8 *buf, u32 len, const void *arg)
  * function it ran. The loop runs with or without an accepted 2006: mode 3 asks what the capture path
  * does without one, mode 8 asks what it does after the no-2020 token.
  */
-static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app)
+static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app,
+			  int touches, bool stop_done)
 {
 	u8 reply[FP_CMD_GET_DCSINFO_LEN] = { 0 };
 	int i, ret, status;
 
 	/* One cycle per touch; a still finger yields no progress and each line says so. */
-	for (i = 0; i < 20; i++) {
+	for (i = 0; i < touches; i++) {
 		int s2007, s2004, s2003, s2008;
 
 		memset(reply, 0, sizeof(reply));
@@ -1709,6 +1752,11 @@ static int fp_enrol_cycle(struct qcomtee *qc, struct qcomtee_object *app)
 			   reply, sizeof(reply));
 		pr_info("fp-stage3g: touch %d: 2007 %d, 2004 %d, 2003 %d, 2008 %d\n",
 			i + 1, s2007, s2004, s2003, s2008);
+		if (stop_done && fp_enrol_done) {
+			pr_info("fp-stage3g: touch %d: 2008 TA log reports remain=0/100%%, stopping early\n",
+				i + 1);
+			break;
+		}
 		msleep(2000); /* ~2 s per touch: a person can lift and re-place the finger */
 	}
 
@@ -1912,7 +1960,7 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
 	 * capture, which is the evidence the morning test is for.
 	 */
 
-	return fp_enrol_cycle(qc, app);
+	return fp_enrol_cycle(qc, app, 20, false);
 }
 
 /*
@@ -1927,12 +1975,14 @@ static int fp_session_token(struct qcomtee *qc, struct qcomtee_object *app,
  * also skips the 62-key 2101 replay in the caller) so the no-2101 boot differs from mode 6 in one
  * variable. Mode 6 keeps both candidates.
  *
- * H19 (F0799): @enrol_after runs the same accepted no-2020 session and then the stock 2007/2004/2003/2008
- * per-touch cycle (mode 8) instead of the single no-finger 2007, so the loop's first 2007 is the one that
- * follows 2006 exactly as the HAL sends it.
+ * H19 (F0799): @enrol_touches runs the same accepted no-2020 session and then the stock 2007/2004/2003/2008
+ * per-touch cycle instead of the single no-finger 2007, so the loop's first 2007 is the one that follows 2006
+ * exactly as the HAL sends it. Mode 8 uses 20 touches without early stop; mode 9 (Entry 48) uses up to 40 and
+ * @stop_done stops as soon as the 2008 TA log reports remain=0 / percentage=100.
  */
 static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
-			     bool empty_key_retry, bool enrol_after)
+			     bool empty_key_retry, int enrol_touches,
+			     bool stop_done)
 {
 	static const struct {
 		u32 cmd, len;
@@ -2023,9 +2073,9 @@ static int fp_session_no2020(struct qcomtee *qc, struct qcomtee_object *app,
 		return -EIO;
 	}
 
-	/* H19: mode 8 goes straight into the stock cycle; its first 2007 is the one after 2006. */
-	if (enrol_after)
-		return fp_enrol_cycle(qc, app);
+	/* H19/mode 9: go straight into the stock cycle; its first 2007 is the one after 2006. */
+	if (enrol_touches)
+		return fp_enrol_cycle(qc, app, enrol_touches, stop_done);
 
 	/* H9: 2006 answered 0, so run one 2007 without a finger in the same boot. */
 	memset(reply, 0, sizeof(reply));
@@ -2570,6 +2620,8 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 	 * 7 = H13 (F0792): mode 6's session with no 62-key 2101 replay and one zero-HMAC 2006 only.
 	 * 8 = H19 (F0799): mode 6's exact setup and session, then the stock 2007/2004/2003/2008 cycle
 	 *     20 times with 2004/2003/2008 logging their TA extra, then 2022/2102 and one ENUMERATE.
+	 * 9 = Entry 48: mode 8's exact setup and session, loop up to 40 touches and stop early once the
+	 *     2008 TA log reports remain=0 or percentage=100, then 2022/2102 and one ENUMERATE.
 	 */
 	if (mode == 4) {
 		if (!fp_keymaster_key(qc, km_keys[0]))
@@ -2577,15 +2629,16 @@ static int fp_do_sequence(struct qcomtee *qc, int mode)
 		else
 			pr_err("fp-stage3g: H1: no keymaster key; the invented key is used\n");
 	}
-	if (mode == 2 || mode == 3 || mode == 4 || mode == 5 || mode == 6 ||
-	    mode == 7 || mode == 8) {
+	if (mode >= 2 && mode <= 9) {
 		if (mode == 5 && have_km) {
 			ret = fp_session_token(qc, jv_app, false, km_keys[0],
 					       have_shared ? km_shared : NULL);
 			pr_info("fp-stage3g: token session mode 5 -> %d\n", ret);
-		} else if (mode == 6 || mode == 7 || mode == 8) {
+		} else if (mode >= 6) {
 			ret = fp_session_no2020(qc, jv_app,
-						mode == 6 || mode == 8, mode == 8);
+						mode == 6 || mode >= 8,
+						mode >= 8 ? (mode == 9 ? 40 : 20) : 0,
+						mode == 9);
 			pr_info("fp-stage3g: token session mode %d -> %d\n",
 				mode, ret);
 		} else {
@@ -2624,7 +2677,7 @@ static ssize_t fp_probe_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	if (!count || !fp_probe_qc)
 		return -EINVAL;
-	if (buf[0] >= '1' && buf[0] <= '8')
+	if (buf[0] >= '1' && buf[0] <= '9')
 		mode = buf[0] - '0';
 	pr_info("fp-stage3g: trigger mode %d\n", mode);
 
