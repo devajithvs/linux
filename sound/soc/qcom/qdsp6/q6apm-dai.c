@@ -545,6 +545,9 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 {
 	const u8 *open_blob = capture ? vg_tx_open_spf : vg_open_spf;
 	size_t open_len = capture ? VG_TX_OPEN_LEN : VG_OPEN_LEN;
+	const u8 *cfg_blob = capture ? vg_tx_open_cfg_spf : vg_open_cfg_spf;
+	size_t cfg_len = capture ? VG_TX_OPEN_CFG_LEN : VG_OPEN_CFG_LEN;
+	size_t cfg_off = capture ? VOICE_TX_CFG_OFF : VOICE_CFG_OFF;
 	const char *side = capture ? "TX" : "RX";
 	struct audioreach_graph_info *info;
 	int ret;
@@ -590,6 +593,17 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 	if (ret)
 		goto err_unmap;
 	vg->open = true;
+
+	/* Stock sends a graph-module SET_CFG right after each GRAPH_OPEN,
+	 * before the VCPM REGISTER_CFG tables (F0845).
+	 */
+	memcpy((u8 *)vg->buf + cfg_off, cfg_blob, cfg_len);
+	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+				   vg->addr + cfg_off, vg->handle, cfg_len);
+	dev_info(dev, "voice: %s post-open SET_CFG %zu B status %d\n",
+		 side, cfg_len, ret);
+	if (ret)
+		goto err_unmap;
 	return 0;
 
 err_unmap:
