@@ -106,9 +106,10 @@
 /* Combined voice GRAPH_OPEN (F0883): four proxy sub-graphs RX 0xb0000044 +
  * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The SH graph is pruned to 3
  * modules/480 B (sha256 2d1efce1...) to free ADSP heap 0x40; a 20-module
- * 2,464 B blob and a 16-module 2,272 B blob (4447+4598) still timed out -110,
- * so probe the 15-module 2,208 B blob restoring TX 0x4598 only
- * (444a:1->4598:2, 444a:3->4598:4, 4598:1->42f4:2), sha256 f087f461... .
+ * 2,464 B blob, a 16-module 2,272 B blob (4447+4598) and a 15-module
+ * 2,208 B blob with 0x4598 only all still timed out -110, so probe the
+ * 15-module 2,208 B blob restoring TX 0x4447 only (EC ref
+ * 4448:3->4447:2->4449:4), sha256 1844c742... .
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 #define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
@@ -689,8 +690,9 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * port, so APM/VCPM creates one VSID object (F0860). F0881's 15/16-module
 	 * timeouts were opened after the 14-module 3-SG SH graph; the SH graph is
 	 * now pruned to 3 modules/480 B (F0883), freeing ADSP heap 0x40. The
-	 * 20-module 2,464 B and 16-module 2,272 B blobs still timed out -110;
-	 * probe the 15-module 2,208 B blob restoring 0x4598 only.
+	 * 20-module 2,464 B, 16-module 2,272 B and 15-module 0x4598-only
+	 * blobs still timed out -110; probe the 15-module 2,208 B blob
+	 * restoring 0x4447 only.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
