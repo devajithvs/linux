@@ -94,10 +94,10 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Combined voice GRAPH_OPEN (F0871): one RX proxy sub-graph 0xb0000044 +
- * two TX proxy sub-graphs 0xb000003f + 0xb00000b1, 20 records, 3,272 B,
- * array sha256
- * f5740873e625841ea0f87538ae6c09f51037255a08b6beffcc6960c1fc2b0ef1.
+/* Pruned combined voice GRAPH_OPEN (F0872): four proxy sub-graphs RX
+ * 0xb0000044 + 0xb0000040 and TX 0xb000003f + 0xb00000b1, 13 essential
+ * modules (logging/PP pruned), 24 records, 2,024 B, array sha256
+ * 5d0525f1cca32c2ef99aaed53a1b6b6e156d08b0cfa75bcab64898a4272c3733.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 
@@ -109,12 +109,13 @@ static const u32 voice_tx_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039,
 };
 
-/* Proxy SGs opened by the 3,272 B combined GRAPH_OPEN (F0871) plus the
+/* Proxy SGs opened by the 2,024 B pruned combined GRAPH_OPEN (F0872:
+ * RX 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the
  * non-proxy hardware-endpoint SGs opened by the separate non-proxy open
  * (RX 0xb0000045, TX 0xb0000039, F0869).
  */
 static const u32 voice_rx_paired_sg[] = {
-	0xb0000045, 0xb0000044,
+	0xb0000045, 0xb0000044, 0xb0000040,
 };
 
 static const u32 voice_tx_paired_sg[] = {
@@ -729,7 +730,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 3272);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2024);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -746,9 +747,10 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One combined 3-proxy-SG GRAPH_OPEN (3,272 B, F0871: RX
-	 * 0xb0000044 + TX 0xb000003f + TX 0xb00000b1) sent via the RX port,
-	 * so APM/VCPM creates one VSID object (F0860).
+	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,024 B, F0872: RX
+	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1, 13 essential
+	 * modules) sent via the RX port, so APM/VCPM creates one VSID object
+	 * (F0860) within the 2-SG size/module heap budget (F0869/F0871).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
 	       VG_OPEN_COMBINED_LEN);
@@ -764,7 +766,8 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
 	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
-	 * VCPM's graph-info stays at the 3-proxy-SG budget (F0871/F0869).
+	 * VCPM's graph-info stays at the 4-proxy-SG combined open's budget
+	 * (F0872/F0869).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
 	       VG_OPEN_NONPROXY_LEN);
@@ -1269,17 +1272,17 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* One combined 3-proxy-SG GRAPH_OPEN (3,272 B, F0871) via the RX
-	 * port, then each side's post-open SET_CFG.
+	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,024 B, F0872) via
+	 * the RX port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
 	if (ret)
 		goto err;
 
 	/* Register both graphs' VCPM tables before any VSID configuration:
-	 * only the kept proxy SGs' tables (RX 14,736 B 0xb0000044, TX
-	 * 3,824 B 0xb000003f + 19,368 B 0xb00000b1); tables for omitted
-	 * SGs are skipped (F0871).
+	 * only the opened proxy SGs' tables (RX 14,736 B 0xb0000044 +
+	 * 1,048 B 0xb0000040, TX 3,824 B 0xb000003f + 19,368 B
+	 * 0xb00000b1); 0xb0000041's 968 B table is skipped (F0872).
 	 */
 	ret = q6apm_voice_register_vcpm(dev, rx, false, voice_rx_paired_sg,
 					ARRAY_SIZE(voice_rx_paired_sg));
@@ -1310,7 +1313,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* Prepare and start all opened paired sub-graphs: RX b0000045+b44,
+	/* Prepare and start all opened paired sub-graphs: RX b0000045+b44+b40,
 	 * then TX b000003f+b1+b39.
 	 */
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_PREPARE,
