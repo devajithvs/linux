@@ -50,12 +50,13 @@
  * stock ODM open payloads, sent out of band from shared memory because the
  * tplg graph builder cannot express the stock container properties and data
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
- * identity and memory-map plumbing.  Playback prepare opens the RX graph
- * (F0800); capture prepare runs the stock paired order from one trigger on
- * the one q6apm client: open RX graph 20 (stock's exact 3,264 B four-SGID
- * payload, F0848) and register its VCPM tables, open TX graph 21 and register
- * its VCPM tables, then configure both (RX VSID + CAL_KEYS, TX channel info),
- * then prepare and start RX followed by TX (F0826).
+ * identity and memory-map plumbing.  Both front ends share one refcounted
+ * paired RX+TX voice graph (F0875): the first stream to prepare starts it
+ * (shared 3-SG graph, 2,096 B combined + 1,376 B non-proxy GRAPH_OPEN, VCPM
+ * tables, RX VSID + CAL_KEYS, TX channel info, endpoints, RX/TX GRAPH_PREPARE
+ * and GRAPH_START); the other stream and repeated prepares only bump the
+ * refcount and return 0, and teardown runs when the last stream closes.  Each
+ * stream keeps its own hrtimer for its hw pointer.
  */
 #define VOICE_DAI_ID_PLAYBACK	20
 #define VOICE_DAI_ID_CAPTURE	21
@@ -101,14 +102,6 @@
  * cff2b999d71bf2b73f968a30ebc1332acef8d167441cdf674cf49ba1e7917eeb.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
-
-static const u32 voice_rx_sg[] = {
-	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
-};
-
-static const u32 voice_tx_sg[] = {
-	0xb000003f, 0xb00000b1, 0xb0000039,
-};
 
 /* Proxy SGs opened by the 2,024 B pruned combined GRAPH_OPEN (F0872:
  * RX 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the
@@ -168,6 +161,22 @@ struct q6apm_voice {
 	struct mutex lock;
 };
 
+/* One paired RX+TX voice graph shared by VOICEMMODE1p (playback) and
+ * VOICEMMODE1c (capture): each FE holds a reference from prepare to close,
+ * so concurrent opens/prepares never allocate the fixed GPR src ports twice
+ * and teardown runs only when the last reference is dropped (F0875).
+ */
+static struct {
+	struct mutex lock;
+	int users;
+	struct q6apm_voice rx;
+	struct q6apm_voice tx;
+	struct q6apm_voice sh;
+	struct q6apm_voice map;
+} voice_shared = {
+	.lock = __MUTEX_INITIALIZER(voice_shared.lock),
+};
+
 static const struct snd_compr_codec_caps q6apm_compr_caps = {
 	.num_descriptors = 1,
 	.descriptor[0].max_ch = 2,
@@ -214,13 +223,10 @@ struct q6apm_dai_rtd {
 	spinlock_t lock;
 	bool notify_on_drain;
 	bool voice;
+	bool voice_prepared;
 	struct hrtimer voice_timer;
 	atomic_t voice_running;
 	snd_pcm_uframes_t voice_hw_ptr;
-	struct q6apm_voice vg;		/* playback: RX graph 20; capture: TX graph 21 */
-	struct q6apm_voice vg_rx;	/* capture paired TX: RX graph 20 */
-	struct q6apm_voice vg_sh;	/* stock shared 3-SG graph b000016a/2d/2e */
-	struct q6apm_voice vg_map;	/* stock static map port 0x2002 */
 };
 
 struct q6apm_dai_data {
@@ -411,6 +417,9 @@ static int q6apm_voice_send_sync(struct q6apm_voice *vg, struct gpr_pkt *pkt,
 {
 	const struct gpr_hdr *hdr = &pkt->hdr;
 	int rc;
+
+	if (!vg || !vg->port)
+		return -EINVAL;
 
 	mutex_lock(&vg->lock);
 	vg->result.opcode = 0;
@@ -682,44 +691,6 @@ static int q6apm_voice_post_open_cfg(struct device *dev,
 				   vg->addr + cfg_off, vg->handle, cfg_len);
 	dev_info(dev, "voice: %s post-open SET_CFG %zu B lsw %#x status %d\n",
 		 side, cfg_len, cfg_off, ret);
-	return ret;
-}
-
-static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
-				  struct q6apm_dai_data *pdata,
-				  struct q6apm_voice *vg, int graph_id,
-				  bool capture, struct q6apm_voice *sh)
-{
-	const u8 *open_blob = capture ? vg_tx_open_spf : vg_open_spf;
-	size_t open_len = capture ? VG_TX_OPEN_LEN : VG_OPEN_LEN;
-	const char *side = capture ? "TX" : "RX";
-	int ret;
-
-	ret = q6apm_voice_setup_graph(dev, apm, pdata, vg, graph_id, capture, sh);
-	if (ret)
-		return ret;
-
-	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, open_blob, open_len);
-	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_GRAPH_OPEN,
-				   vg->addr + VOICE_GRAPH_OFF,
-				   vg->handle, open_len);
-	dev_info(dev, "voice: %s GRAPH_OPEN %zu B status %d\n", side, open_len, ret);
-	if (ret)
-		goto err_port;
-	vg->open = true;
-
-	ret = q6apm_voice_post_open_cfg(dev, vg, capture);
-	if (ret)
-		return ret;
-	return 0;
-
-err_port:
-	gpr_free_port(vg->port);
-	vg->port = NULL;
-	vg->buf = NULL;
-	vg->addr = 0;
-	vg->handle = 0;
-	vg->map = NULL;
 	return ret;
 }
 
@@ -1068,6 +1039,9 @@ static void q6apm_voice_teardown_sgs(struct device *dev, int graph_id,
 	const char *side = capture ? "TX" : "RX";
 	int ret;
 
+	if (!vg || !vg->port || !vg->buf)
+		return;
+
 	if (vg->open) {
 		q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_STOP, sgs, nsg);
 		q6apm_voice_deregister_vcpm(dev, vg, capture, sgs, nsg);
@@ -1076,6 +1050,7 @@ static void q6apm_voice_teardown_sgs(struct device *dev, int graph_id,
 		ret = q6apm_voice_unmap(vg, graph_id, &vg->vcpm_handle);
 		dev_info(dev, "voice: %s VCPM unmap status %d\n", side, ret);
 	}
+	vg->vcpm_handle = 0;
 	if (vg->open) {
 		q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_CLOSE, sgs, nsg);
 		vg->open = false;
@@ -1096,15 +1071,6 @@ static void q6apm_voice_teardown_sgs(struct device *dev, int graph_id,
 	vg->addr = 0;
 	vg->handle = 0;
 	vg->map = NULL;
-}
-
-static void q6apm_voice_teardown(struct device *dev, int graph_id,
-				 struct q6apm_voice *vg, bool capture)
-{
-	q6apm_voice_teardown_sgs(dev, graph_id, vg, capture,
-				 capture ? voice_tx_sg : voice_rx_sg,
-				 capture ? ARRAY_SIZE(voice_tx_sg) :
-					   ARRAY_SIZE(voice_rx_sg));
 }
 
 static int q6apm_voice_endpoint_cfg(struct device *dev,
@@ -1196,67 +1162,13 @@ static int q6apm_voice_cmd(struct device *dev, struct q6apm_voice *vg,
 	return ret;
 }
 
-static int q6apm_voice_rx_start(struct snd_soc_component *component,
-				struct snd_pcm_substream *substream)
+static int q6apm_voice_paired_start(struct snd_soc_component *component)
 {
 	struct q6apm_dai_data *pdata;
 	struct device *dev = component->dev;
-	struct q6apm_dai_rtd *prtd = substream->runtime->private_data;
-	struct q6apm_voice *vg = &prtd->vg;
-	struct q6apm *apm;
-	int ret;
-
-	pdata = snd_soc_component_get_drvdata(component);
-	apm = dev_get_drvdata(dev->parent);
-	if (!pdata || !apm)
-		return -EINVAL;
-
-	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
-				       &prtd->vg_map);
-	if (ret)
-		goto err;
-	ret = q6apm_voice_open_graph(dev, apm, pdata, vg,
-				     VOICE_DAI_ID_PLAYBACK, false, &prtd->vg_sh);
-	if (ret)
-		goto err;
-	ret = q6apm_voice_vcpm_vsid(dev, vg, false, VOICE_CFG_OFF);
-	if (ret)
-		goto err;
-	ret = q6apm_voice_register_vcpm(dev, vg, false, voice_rx_sg,
-					ARRAY_SIZE(voice_rx_sg));
-	if (ret)
-		goto err;
-	ret = q6apm_voice_endpoint_cfg(dev, vg, VOICE_CFG_OFF, false);
-	if (ret)
-		goto err;
-	ret = q6apm_voice_cmd(dev, vg, APM_CMD_GRAPH_PREPARE,
-			      voice_rx_sg, ARRAY_SIZE(voice_rx_sg),
-			      "RX GRAPH_PREPARE");
-	if (ret)
-		goto err;
-	ret = q6apm_voice_cmd(dev, vg, APM_CMD_GRAPH_START,
-			      voice_rx_sg, ARRAY_SIZE(voice_rx_sg),
-			      "RX GRAPH_START");
-	if (ret)
-		goto err;
-
-	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
-	return 0;
-
-err:
-	q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, vg, false);
-	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
-	return ret;
-}
-
-static int q6apm_voice_paired_start(struct snd_soc_component *component,
-				    struct snd_pcm_substream *substream)
-{
-	struct q6apm_dai_data *pdata;
-	struct device *dev = component->dev;
-	struct q6apm_dai_rtd *prtd = substream->runtime->private_data;
-	struct q6apm_voice *rx = &prtd->vg_rx;
-	struct q6apm_voice *tx = &prtd->vg;
+	struct q6apm_voice *rx = &voice_shared.rx;
+	struct q6apm_voice *tx = &voice_shared.tx;
+	struct q6apm_voice *sh = &voice_shared.sh;
 	struct q6apm *apm;
 	int ret;
 
@@ -1269,15 +1181,15 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	 * first so its modules 0x4612/0x4614 exist as connection endpoints
 	 * of the RX and TX voice graphs (F0845/F0848).
 	 */
-	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
-				       &prtd->vg_map);
+	ret = q6apm_voice_shared_start(dev, apm, pdata, sh,
+				       &voice_shared.map);
 	if (ret)
 		goto err;
 
 	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,096 B, F0873) via
 	 * the RX port, then each side's post-open SET_CFG.
 	 */
-	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
+	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, sh);
 	if (ret)
 		goto err;
 
@@ -1350,41 +1262,66 @@ err:
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
-	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
+	q6apm_voice_shared_teardown(dev, sh);
 	return ret;
 }
 
 static int q6apm_voice_start(struct snd_soc_component *component,
-			     struct snd_pcm_substream *substream, int graph_id)
+			     struct snd_pcm_substream *substream)
 {
 	struct q6apm_dai_rtd *prtd = substream->runtime->private_data;
+	struct device *dev = component->dev;
+	int ret;
 
-	if (graph_id == VOICE_DAI_ID_CAPTURE)
-		return q6apm_voice_paired_start(component, substream);
-
-	if (prtd->vg.buf)
-		return 0;
-	return q6apm_voice_rx_start(component, substream);
+	mutex_lock(&voice_shared.lock);
+	if (prtd->voice_prepared) {
+		ret = 0;
+		goto out;
+	}
+	if (!voice_shared.users) {
+		ret = q6apm_voice_paired_start(component);
+		if (ret)
+			goto out;
+	}
+	voice_shared.users++;
+	prtd->voice_prepared = true;
+	dev_info(dev, "voice: shared voice graph prepared, users %d\n",
+		 voice_shared.users);
+	ret = 0;
+out:
+	mutex_unlock(&voice_shared.lock);
+	return ret;
 }
 
-static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_id,
+static void q6apm_voice_cleanup(struct snd_soc_component *component,
 				struct q6apm_dai_rtd *prtd)
 {
 	struct device *dev = component->dev;
 
-	if (graph_id == VOICE_DAI_ID_CAPTURE) {
-		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
-					 &prtd->vg_rx, false,
-					 voice_rx_paired_sg,
-					 ARRAY_SIZE(voice_rx_paired_sg));
-		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE,
-					 &prtd->vg, true,
-					 voice_tx_paired_sg,
-					 ARRAY_SIZE(voice_tx_paired_sg));
-	} else {
-		q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, &prtd->vg, false);
+	mutex_lock(&voice_shared.lock);
+	if (!prtd->voice_prepared) {
+		mutex_unlock(&voice_shared.lock);
+		return;
 	}
-	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
+	prtd->voice_prepared = false;
+	if (voice_shared.users > 0)
+		voice_shared.users--;
+	dev_info(dev, "voice: shared voice graph cleanup, users %d\n",
+		 voice_shared.users);
+	if (voice_shared.users) {
+		mutex_unlock(&voice_shared.lock);
+		return;
+	}
+	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
+				 &voice_shared.rx, false,
+				 voice_rx_paired_sg,
+				 ARRAY_SIZE(voice_rx_paired_sg));
+	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE,
+				 &voice_shared.tx, true,
+				 voice_tx_paired_sg,
+				 ARRAY_SIZE(voice_tx_paired_sg));
+	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
+	mutex_unlock(&voice_shared.lock);
 }
 
 static int q6apm_dai_prepare(struct snd_soc_component *component,
@@ -1392,22 +1329,17 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
-	struct snd_soc_pcm_runtime *soc_prtd;
 	struct audioreach_module_config cfg;
-	struct snd_soc_dai *cpu_dai;
 	struct device *dev = component->dev;
 	struct q6apm_dai_data *pdata;
-	int graph_id, ret;
+	int ret;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
 		return -EINVAL;
 
 	if (prtd && prtd->voice) {
-		soc_prtd = snd_soc_substream_to_rtd(substream);
-		cpu_dai = snd_soc_rtd_to_cpu(soc_prtd, 0);
-		graph_id = cpu_dai->driver->id;
-		ret = q6apm_voice_start(component, substream, graph_id);
+		ret = q6apm_voice_start(component, substream);
 		if (ret)
 			return ret;
 		prtd->state = Q6APM_STREAM_RUNNING;
@@ -1729,13 +1661,9 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->voice) {
-		struct snd_soc_pcm_runtime *soc_prtd =
-			snd_soc_substream_to_rtd(substream);
-		struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(soc_prtd, 0);
-
 		atomic_set(&prtd->voice_running, 0);
 		hrtimer_cancel(&prtd->voice_timer);
-		q6apm_voice_cleanup(component, cpu_dai->driver->id, prtd);
+		q6apm_voice_cleanup(component, prtd);
 		prtd->graph = NULL;
 		kfree(prtd);
 		runtime->private_data = NULL;
