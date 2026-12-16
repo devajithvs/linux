@@ -26,6 +26,7 @@
 #include "voice_tx_blob.h"
 #include "voice_tx_vcpm_blob.h"
 #include "voice_combined_blob.h"
+#include "voice_combined_fallback_blob.h"
 #include "voice_nonproxy_blob.h"
 
 #define DRV_NAME "q6apm-dai"
@@ -87,6 +88,9 @@
 #define PARAM_ID_MFC_OUT_MEDIA_FMT	0x08001024
 #define PARAM_ID_I2S_INTF_CFG	0x08001019
 #define MODULE_IID_CODEC_DMA_SOURCE	0x43af
+#define MODULE_IID_RX_1132	0x42f8
+#define MODULE_IID_TX_1132	0x42f4
+#define PARAM_ID_MODULE_ENABLE	0x1000109a
 #define MODULE_IID_MFC_0	0x465b
 #define MODULE_IID_MFC_1	0x41dd
 #define MODULE_IID_I2S_SINK	0x4023
@@ -98,16 +102,17 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Pruned combined voice GRAPH_OPEN (F0873): four proxy sub-graphs RX
- * 0xb0000044 + 0xb0000040 and TX 0xb000003f + 0xb00000b1, 13 essential
- * modules (logging/PP pruned), direct MODULE_CONN splices 0x421f->0x42f8,
- * 0x45c0->0x41d4 and 0x444a->0x41ae, 25 records, 2,096 B, array sha256
- * cff2b999d71bf2b73f968a30ebc1332acef8d167441cdf674cf49ba1e7917eeb.
+/* Combined voice GRAPH_OPEN (F0880): four proxy sub-graphs RX 0xb0000044 +
+ * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The full 20-module blob
+ * restores stock's non-logging TX b00000b1 chain 444c..4456/42f4 (2,432 B,
+ * sha256 62698b14...); the 14-module fallback keeps 0x42f4 with the direct
+ * splice 444a->42f4->41ae (2,144 B, sha256 e9cd0ed3...).
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
+#define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
 
-/* Proxy SGs opened by the 2,024 B pruned combined GRAPH_OPEN (F0872:
- * RX 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the
+/* Proxy SGs opened by the combined GRAPH_OPEN (F0880: 2,432 B full / 2,144 B
+ * fallback, RX 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the
  * non-proxy hardware-endpoint SGs opened by the separate non-proxy open
  * (RX 0xb0000045, TX 0xb0000039, F0869).
  */
@@ -595,60 +600,6 @@ static int q6apm_voice_mgmt(struct device *dev, struct q6apm_voice *vg,
 	return ret;
 }
 
-static int q6apm_voice_vcpm_vsid(struct device *dev, struct q6apm_voice *vg,
-				 bool capture, size_t cfg_off)
-{
-	u32 *w = (u32 *)((u8 *)vg->buf + cfg_off);
-	u32 nwords = 6;
-	int ret;
-
-	w[0] = VCPM_MODULE_INSTANCE_ID;
-	w[1] = VCPM_PARAM_ID_VSID;
-	w[2] = 4;
-	w[3] = 0;
-	w[4] = VOICEMMODE1;
-	w[5] = 0;
-	if (capture) {
-		/* Stock's PAL also sets TX's channel info after its VSID. */
-		w[6] = VCPM_MODULE_INSTANCE_ID;
-		w[7] = VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO;
-		w[8] = 8;
-		w[9] = 0;
-		w[10] = VOICEMMODE1;
-		/* Stock getDeviceChannelInfo() reads 2 from the voice-dmic-ef device attr. */
-		w[11] = 2;
-		nwords = 12;
-	}
-
-	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-				   vg->addr + cfg_off, vg->handle,
-				   nwords * sizeof(u32));
-	dev_info(dev, "voice: %s VSID%s status %d\n",
-		 capture ? "TX" : "RX", capture ? "+channel info" : "", ret);
-	return ret;
-}
-
-static int q6apm_voice_ep_param(struct device *dev, struct q6apm_voice *vg,
-				size_t cfg_off, u32 iid, u32 pid,
-				const u32 *val, u32 nwords)
-{
-	u32 psize = nwords * sizeof(u32);
-	u32 total = ALIGN(APM_MODULE_PARAM_DATA_SIZE + psize, 8);
-	u8 *base = (u8 *)vg->buf + cfg_off;
-	u32 *w = (u32 *)base;
-
-	w[0] = iid;
-	w[1] = pid;
-	w[2] = psize;
-	w[3] = 0;
-	memcpy(&w[4], val, psize);
-	memset(base + APM_MODULE_PARAM_DATA_SIZE + psize, 0,
-	       total - APM_MODULE_PARAM_DATA_SIZE - psize);
-
-	return q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-				    vg->addr + cfg_off, vg->handle, total);
-}
-
 static int q6apm_voice_setup_graph(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *vg, int graph_id,
@@ -713,7 +664,8 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2096);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2144);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -730,11 +682,11 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,096 B, F0873: RX
-	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1, 13 essential
-	 * modules plus direct RX/TX chain splices) sent via the RX port, so
-	 * APM/VCPM creates one VSID object (F0860) within the heap budget
-	 * (F0869/F0871/F0872).
+	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880: RX 0xb0000044 +
+	 * 0xb0000040, TX 0xb000003f + 0xb00000b1, full 20-module stock TX
+	 * chain) sent via the RX port, so APM/VCPM creates one VSID object
+	 * (F0860). If it times out/exceeds the heap budget, fall back to the
+	 * 14-module blob that keeps 0x42f4 with 444a->42f4->41ae.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
 	       VG_OPEN_COMBINED_LEN);
@@ -743,8 +695,21 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 				   VOICE_OPEN_COMBINED_LEN);
 	dev_info(dev, "voice: RX TX combined GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_LEN, ret);
-	if (ret)
-		return ret;
+	if (ret) {
+		dev_warn(dev, "voice: combined GRAPH_OPEN failed %d, fallback %u B\n",
+			 ret, VOICE_OPEN_COMBINED_FALLBACK_LEN);
+		memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
+		       vg_open_combined_fallback_spf,
+		       VOICE_OPEN_COMBINED_FALLBACK_LEN);
+		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
+					   rx->addr + VOICE_GRAPH_OFF,
+					   rx->handle,
+					   VOICE_OPEN_COMBINED_FALLBACK_LEN);
+		dev_info(dev, "voice: RX TX combined fallback GRAPH_OPEN %u B status %d\n",
+			 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
+		if (ret)
+			return ret;
+	}
 	rx->open = true;
 	tx->open = true;
 
@@ -770,9 +735,10 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 }
 
 static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
-				  u32 iid, u32 pid, const u32 *val, u32 nwords)
+				  const char *label, u32 iid, u32 pid,
+				  const void *val, u32 bytes)
 {
-	u32 psize = ALIGN(APM_MODULE_PARAM_DATA_SIZE + nwords * sizeof(u32), 8);
+	u32 psize = ALIGN(APM_MODULE_PARAM_DATA_SIZE + bytes, 8);
 	struct apm_module_param_data *pd;
 	struct gpr_pkt *pkt;
 	int ret;
@@ -785,14 +751,14 @@ static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
 	pd = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
 	pd->module_instance_id = iid;
 	pd->param_id = pid;
-	pd->param_size = nwords * sizeof(u32);
+	pd->param_size = bytes;
 	pd->error_code = 0;
-	memcpy(pd + 1, val, nwords * sizeof(u32));
+	memcpy(pd + 1, val, bytes);
 
 	ret = q6apm_voice_send_sync(vg, pkt, 0);
 	kfree(pkt);
-	dev_info(dev, "voice: SH module %#x param %#x status %d\n",
-		 iid, pid, ret);
+	dev_info(dev, "voice: in-band %s dest %#x iid %#x pid %#x size %u status %d\n",
+		 label, iid, iid, pid, bytes, ret);
 	return ret;
 }
 
@@ -924,16 +890,22 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 	if (ret)
 		goto err;
 
-	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_I2S_SINK,
-				     PARAM_ID_HW_EP_MF_CFG, i2s_mf, 3);
+	ret = q6apm_voice_inband_cfg(dev, vg, "SH hw-ep mf",
+				     MODULE_IID_I2S_SINK,
+				     PARAM_ID_HW_EP_MF_CFG, i2s_mf,
+				     sizeof(i2s_mf));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_I2S_SINK,
-				     PARAM_ID_I2S_INTF_CFG, i2s_cfg, 3);
+	ret = q6apm_voice_inband_cfg(dev, vg, "SH i2s intf",
+				     MODULE_IID_I2S_SINK,
+				     PARAM_ID_I2S_INTF_CFG, i2s_cfg,
+				     sizeof(i2s_cfg));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_inband_cfg(dev, vg, MODULE_IID_SH_4102,
-				     PARAM_ID_MFC_OUT_MEDIA_FMT, mfc_out, 3);
+	ret = q6apm_voice_inband_cfg(dev, vg, "SH mfc out",
+				     MODULE_IID_SH_4102,
+				     PARAM_ID_MFC_OUT_MEDIA_FMT, mfc_out,
+				     sizeof(mfc_out));
 	if (ret)
 		goto err;
 
@@ -1092,25 +1064,28 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 	int ret;
 
 	if (capture) {
-		const u32 cdma_cfg[3] = { 1, 4, 0x6 };
-		const u32 tx_ep_mf[3] = { 48000, (2 << 16) | 16, 1 };
+		/* Stock 0x08001063 active-channel mask is {1, 4, 3} (F0879);
+		 * the three single-module params go in-band to dest 0x43af.
+		 */
+		const u32 cdma_cfg[3] = { 1, 4, 0x3 };
+		const u32 tx_ep_mf[3] = { 48000, 0x00020010, 1 };
 
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_CODEC_DMA_SOURCE,
-					   PARAM_ID_CODEC_DMA_INTF_CFG,
-					   cdma_cfg, ARRAY_SIZE(cdma_cfg));
+		ret = q6apm_voice_inband_cfg(dev, vg, "TX endpoint intf",
+					     MODULE_IID_CODEC_DMA_SOURCE,
+					     PARAM_ID_CODEC_DMA_INTF_CFG,
+					     cdma_cfg, sizeof(cdma_cfg));
 		if (ret)
 			return ret;
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_CODEC_DMA_SOURCE,
-					   PARAM_ID_HW_EP_MF_CFG,
-					   tx_ep_mf, ARRAY_SIZE(tx_ep_mf));
+		ret = q6apm_voice_inband_cfg(dev, vg, "TX endpoint mf",
+					     MODULE_IID_CODEC_DMA_SOURCE,
+					     PARAM_ID_HW_EP_MF_CFG,
+					     tx_ep_mf, sizeof(tx_ep_mf));
 		if (ret)
 			return ret;
-		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-					   MODULE_IID_CODEC_DMA_SOURCE,
-					   PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
-					   fs_factor, ARRAY_SIZE(fs_factor));
+		ret = q6apm_voice_inband_cfg(dev, vg, "TX endpoint fs",
+					     MODULE_IID_CODEC_DMA_SOURCE,
+					     PARAM_ID_HW_EP_FRAME_SIZE_FACTOR,
+					     fs_factor, sizeof(fs_factor));
 		if (ret)
 			return ret;
 	} else {
@@ -1144,23 +1119,20 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 	return 0;
 }
 
-static int q6apm_voice_cal_keys(struct device *dev,
-				struct q6apm_voice *vg, size_t cfg_off)
+static int q6apm_voice_cal_keys(struct device *dev, struct q6apm_voice *vg)
 {
+	/* Stock's active volume key is 3 (post-start .859 CAL_KEYS, F0845/F0879). */
 	const u32 cal_keys[8] = {
 		VOICEMMODE1, 3,
-		VCPM_CAL_KEY_ID_VOLUME_LEVEL, 5,
+		VCPM_CAL_KEY_ID_VOLUME_LEVEL, 3,
 		VCPM_CAL_KEY_ID_VOL_BOOST, 0,
 		VCPM_CAL_KEY_ID_BWE, 0,
 	};
-	int ret;
 
-	ret = q6apm_voice_ep_param(dev, vg, cfg_off,
-				   VCPM_MODULE_INSTANCE_ID,
-				   VCPM_PARAM_ID_CAL_KEYS,
-				   cal_keys, ARRAY_SIZE(cal_keys));
-	dev_info(dev, "voice: RX CAL_KEYS 48 B status %d\n", ret);
-	return ret;
+	return q6apm_voice_inband_cfg(dev, vg, "RX CAL_KEYS",
+				      VCPM_MODULE_INSTANCE_ID,
+				      VCPM_PARAM_ID_CAL_KEYS,
+				      cal_keys, sizeof(cal_keys));
 }
 
 static int q6apm_voice_cmd(struct device *dev, struct q6apm_voice *vg,
@@ -1502,6 +1474,9 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	struct q6apm_voice *tx = &voice_shared.tx;
 	struct q6apm_voice *sh = &voice_shared.sh;
 	struct q6apm *apm;
+	const u32 rx_vsid = VOICEMMODE1;
+	const u32 tx_channel_info[2] = { VOICEMMODE1, 2 };
+	const u8 module_enable[2] = { 1, 0 };
 	int ret;
 
 	pdata = snd_soc_component_get_drvdata(component);
@@ -1518,8 +1493,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	if (ret)
 		goto err;
 
-	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,096 B, F0873) via
-	 * the RX port, then each side's post-open SET_CFG.
+	/* One 4-proxy-SG combined GRAPH_OPEN (F0880 full 2,432 B, fallback
+	 * 2,144 B) via the RX port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, sh);
 	if (ret)
@@ -1539,29 +1514,30 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	if (ret)
 		goto err;
 
-	/* RX side: VSID 0x11c05000 and the 48 B CAL_KEYS record. */
-	ret = q6apm_voice_vcpm_vsid(dev, rx, false, VOICE_CFG_OFF);
+	/* Stock sequence (F0879/F0845): RX VSID, TX channel info (no TX VSID),
+	 * RX CAL_KEYS, all single-module configs in-band to dest=iid.
+	 */
+	ret = q6apm_voice_inband_cfg(dev, rx, "RX VSID",
+				     VCPM_MODULE_INSTANCE_ID,
+				     VCPM_PARAM_ID_VSID,
+				     &rx_vsid, sizeof(rx_vsid));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_cal_keys(dev, rx, VOICE_CFG_OFF);
+	ret = q6apm_voice_inband_cfg(dev, tx, "TX channel info",
+				     VCPM_MODULE_INSTANCE_ID,
+				     VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO,
+				     tx_channel_info, sizeof(tx_channel_info));
+	if (ret)
+		goto err;
+	ret = q6apm_voice_cal_keys(dev, rx);
 	if (ret)
 		goto err;
 
-	/* TX side: channel info (num_channels=2) with the VSID record. */
-	ret = q6apm_voice_vcpm_vsid(dev, tx, true, VOICE_TX_CFG_OFF);
-	if (ret)
-		goto err;
-
+	/* RX endpoint -> RX PREPARE/START -> TX endpoint -> TX PREPARE/START. */
 	ret = q6apm_voice_endpoint_cfg(dev, rx, VOICE_CFG_OFF, false);
 	if (ret)
 		goto err;
-	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true);
-	if (ret)
-		goto err;
 
-	/* Prepare and start all opened paired sub-graphs: RX b0000045+b44+b40,
-	 * then TX b000003f+b1+b39.
-	 */
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_PREPARE,
 			      voice_rx_paired_sg, ARRAY_SIZE(voice_rx_paired_sg),
 			      "RX GRAPH_PREPARE");
@@ -1573,6 +1549,10 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
+
+	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true);
+	if (ret)
+		goto err;
 
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE,
 			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
@@ -1586,6 +1566,21 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
 
+	/* Post-start module enables 0x1000109a=1 on RX 0x42f8 (port 0x2010)
+	 * and TX 0x42f4 (port 0x2012), in-band to dest=iid (F0879).
+	 */
+	ret = q6apm_voice_inband_cfg(dev, rx, "RX 0x42f8 enable",
+				     MODULE_IID_RX_1132,
+				     PARAM_ID_MODULE_ENABLE,
+				     module_enable, sizeof(module_enable));
+	if (ret)
+		goto err;
+	ret = q6apm_voice_inband_cfg(dev, tx, "TX 0x42f4 enable",
+				     MODULE_IID_TX_1132,
+				     PARAM_ID_MODULE_ENABLE,
+				     module_enable, sizeof(module_enable));
+	if (ret)
+		goto err;
 	ret = q6apm_voice_linux_start(component);
 	if (ret) {
 		dev_err(dev, "voice: Linux codec power-up failed %d\n", ret);
