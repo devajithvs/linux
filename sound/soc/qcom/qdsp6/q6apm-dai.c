@@ -94,10 +94,10 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Minimal combined voice GRAPH_OPEN (F0866/F0864): one RX proxy sub-graph
- * 0xb0000044 + one TX proxy sub-graph 0xb000003f, 12 records, 2,080 B,
+/* Combined voice GRAPH_OPEN (F0871): one RX proxy sub-graph 0xb0000044 +
+ * two TX proxy sub-graphs 0xb000003f + 0xb00000b1, 20 records, 3,272 B,
  * array sha256
- * 2b18c03fb9d9559d6cffbffa5d21f8be669a5c2fad365a3abd00407bdb0628c6.
+ * f5740873e625841ea0f87538ae6c09f51037255a08b6beffcc6960c1fc2b0ef1.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 
@@ -109,7 +109,7 @@ static const u32 voice_tx_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039,
 };
 
-/* Proxy SGs opened by the 2,080 B combined GRAPH_OPEN (F0866) plus the
+/* Proxy SGs opened by the 3,272 B combined GRAPH_OPEN (F0871) plus the
  * non-proxy hardware-endpoint SGs opened by the separate non-proxy open
  * (RX 0xb0000045, TX 0xb0000039, F0869).
  */
@@ -118,7 +118,7 @@ static const u32 voice_rx_paired_sg[] = {
 };
 
 static const u32 voice_tx_paired_sg[] = {
-	0xb000003f, 0xb0000039,
+	0xb000003f, 0xb00000b1, 0xb0000039,
 };
 
 static const u32 voice_sh_sg[] = {
@@ -729,7 +729,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2080);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 3272);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -746,8 +746,9 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One combined 2-SG minimal GRAPH_OPEN (2,080 B, F0866) sent via the
-	 * RX port, so APM/VCPM creates one VSID object (F0860).
+	/* One combined 3-proxy-SG GRAPH_OPEN (3,272 B, F0871: RX
+	 * 0xb0000044 + TX 0xb000003f + TX 0xb00000b1) sent via the RX port,
+	 * so APM/VCPM creates one VSID object (F0860).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
 	       VG_OPEN_COMBINED_LEN);
@@ -763,7 +764,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
 	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
-	 * VCPM's graph-info stays at the 2-proxy-SG budget (F0866/F0869).
+	 * VCPM's graph-info stays at the 3-proxy-SG budget (F0871/F0869).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
 	       VG_OPEN_NONPROXY_LEN);
@@ -1268,7 +1269,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* One combined 2-SG minimal GRAPH_OPEN (2,080 B, F0866) via the RX
+	/* One combined 3-proxy-SG GRAPH_OPEN (3,272 B, F0871) via the RX
 	 * port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
@@ -1277,7 +1278,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 
 	/* Register both graphs' VCPM tables before any VSID configuration:
 	 * only the kept proxy SGs' tables (RX 14,736 B 0xb0000044, TX
-	 * 3,824 B 0xb000003f); tables for omitted SGs are skipped (F0867).
+	 * 3,824 B 0xb000003f + 19,368 B 0xb00000b1); tables for omitted
+	 * SGs are skipped (F0871).
 	 */
 	ret = q6apm_voice_register_vcpm(dev, rx, false, voice_rx_paired_sg,
 					ARRAY_SIZE(voice_rx_paired_sg));
@@ -1309,7 +1311,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 
 	/* Prepare and start all opened paired sub-graphs: RX b0000045+b44,
-	 * then TX b000003f+b39.
+	 * then TX b000003f+b1+b39.
 	 */
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_PREPARE,
 			      voice_rx_paired_sg, ARRAY_SIZE(voice_rx_paired_sg),
