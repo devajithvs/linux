@@ -683,33 +683,23 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	}
 
 	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880: RX 0xb0000044 +
-	 * 0xb0000040, TX 0xb000003f + 0xb00000b1, full 20-module stock TX
-	 * chain) sent via the RX port, so APM/VCPM creates one VSID object
-	 * (F0860). If it times out/exceeds the heap budget, fall back to the
-	 * 14-module blob that keeps 0x42f4 with 444a->42f4->41ae.
+	 * 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX port, so
+	 * APM/VCPM creates one VSID object (F0860). The full 20-module
+	 * 2,432 B blob exceeds the ADSP default-heap envelope: boot
+	 * voice-tx31 sent it first, its GRAPH_OPEN timed out -110 after 5 s
+	 * and left the APM heap wedged so a same-boot retry got status 18.
+	 * Use the clean 14-module 2,144 B fallback (keep 0x42f4 with
+	 * 444a:1->42f4:2->41ae:2) directly so the first prepare succeeds.
 	 */
-	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
-	       VG_OPEN_COMBINED_LEN);
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
+	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
-				   VOICE_OPEN_COMBINED_LEN);
-	dev_info(dev, "voice: RX TX combined GRAPH_OPEN %u B status %d\n",
-		 VOICE_OPEN_COMBINED_LEN, ret);
-	if (ret) {
-		dev_warn(dev, "voice: combined GRAPH_OPEN failed %d, fallback %u B\n",
-			 ret, VOICE_OPEN_COMBINED_FALLBACK_LEN);
-		memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
-		       vg_open_combined_fallback_spf,
-		       VOICE_OPEN_COMBINED_FALLBACK_LEN);
-		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
-					   rx->addr + VOICE_GRAPH_OFF,
-					   rx->handle,
-					   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-		dev_info(dev, "voice: RX TX combined fallback GRAPH_OPEN %u B status %d\n",
-			 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
-		if (ret)
-			return ret;
-	}
+				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
+	dev_info(dev, "voice: RX TX combined fallback GRAPH_OPEN %u B status %d\n",
+		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
+	if (ret)
+		return ret;
 	rx->open = true;
 	tx->open = true;
 
