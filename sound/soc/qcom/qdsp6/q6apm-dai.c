@@ -665,7 +665,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2224);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2144);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -682,20 +682,19 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0881: RX
+	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0882: RX
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
-	 * port, so APM/VCPM creates one VSID object (F0860). Boot1's 16-module
-	 * 2,256 B graph (0x4598 + 0x4447) and boot2's 15-module 2,208 B graph
-	 * (0x4447 dropped) both timed out -110; boot3 restores 0x4598's second
-	 * input (stock 444a:3->444b LOG->4598:4) as a direct splice: 15 modules,
-	 * 2,224 B, 4448:3->4449:4, 444a:1/3->4598:2/4->42f4:2->41ae:2.
+	 * port, so APM/VCPM creates one VSID object (F0860). F0881 proved the
+	 * 15/16-module 2,208-2,256 B graphs all time out -110 on this SPF heap
+	 * state; restore the measured 14-module 2,144 B graph (444a:1->42f4:2
+	 * ->41ae:2) and keep only the TX DAPM-before-SDW reorder fix.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined 15-module GRAPH_OPEN %u B status %d\n",
+	dev_info(dev, "voice: RX TX combined 14-module GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
