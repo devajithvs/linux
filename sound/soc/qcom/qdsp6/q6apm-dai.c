@@ -11,6 +11,7 @@
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <linux/spinlock.h>
+#include <linux/hrtimer.h>
 #include <sound/pcm.h>
 #include <asm/div64.h>
 #include <asm/dma.h>
@@ -230,6 +231,9 @@ struct q6apm_dai_rtd {
 	spinlock_t lock;
 	bool notify_on_drain;
 	bool voice;
+	struct hrtimer voice_timer;
+	atomic_t voice_running;
+	snd_pcm_uframes_t voice_hw_ptr;
 	struct q6apm_voice vg;		/* playback: RX graph 20; capture: TX graph 21 */
 	struct q6apm_voice vg_rx;	/* capture paired TX: RX graph 20 */
 	struct q6apm_voice vg_sh;	/* stock shared 3-SG graph b000016a/2d/2e */
@@ -1587,6 +1591,56 @@ static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
 	return ret;
 }
 
+/*
+ * Hostless voice streams have no shared-memory data path or DSP client
+ * events, so drive the ALSA hw pointer from a period hrtimer: callers such
+ * as arecord then complete normally instead of starving at pcm_read.
+ */
+static void q6apm_voice_timer_stop(struct q6apm_dai_rtd *prtd)
+{
+	atomic_set(&prtd->voice_running, 0);
+	if (!hrtimer_callback_running(&prtd->voice_timer))
+		hrtimer_cancel(&prtd->voice_timer);
+}
+
+static void q6apm_voice_timer_start(struct q6apm_dai_rtd *prtd)
+{
+	struct snd_pcm_runtime *runtime = prtd->substream->runtime;
+	u64 period_ns = div_u64((u64)runtime->period_size * NSEC_PER_SEC,
+				runtime->rate);
+
+	WRITE_ONCE(prtd->voice_hw_ptr, 0);
+	atomic_set(&prtd->voice_running, 1);
+	hrtimer_start(&prtd->voice_timer, ns_to_ktime(period_ns),
+		      HRTIMER_MODE_REL_SOFT);
+}
+
+static enum hrtimer_restart q6apm_voice_timer(struct hrtimer *timer)
+{
+	struct q6apm_dai_rtd *prtd = container_of(timer, struct q6apm_dai_rtd,
+						  voice_timer);
+	struct snd_pcm_runtime *runtime = prtd->substream->runtime;
+	snd_pcm_uframes_t hw_ptr;
+	u64 period_ns;
+
+	if (!atomic_read(&prtd->voice_running))
+		return HRTIMER_NORESTART;
+
+	hw_ptr = READ_ONCE(prtd->voice_hw_ptr) + runtime->period_size;
+	if (hw_ptr >= runtime->buffer_size)
+		hw_ptr -= runtime->buffer_size;
+	WRITE_ONCE(prtd->voice_hw_ptr, hw_ptr);
+
+	snd_pcm_period_elapsed(prtd->substream);
+	if (!atomic_read(&prtd->voice_running))
+		return HRTIMER_NORESTART;
+
+	period_ns = div_u64((u64)runtime->period_size * NSEC_PER_SEC,
+			    runtime->rate);
+	hrtimer_forward_now(timer, ns_to_ktime(period_ns));
+	return HRTIMER_RESTART;
+}
+
 static int q6apm_dai_trigger(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream, int cmd)
 {
@@ -1594,8 +1648,23 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	int ret = 0;
 
-	if (prtd->voice)
+	if (prtd->voice) {
+		switch (cmd) {
+		case SNDRV_PCM_TRIGGER_START:
+		case SNDRV_PCM_TRIGGER_RESUME:
+		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+			q6apm_voice_timer_start(prtd);
+			break;
+		case SNDRV_PCM_TRIGGER_STOP:
+		case SNDRV_PCM_TRIGGER_SUSPEND:
+		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			q6apm_voice_timer_stop(prtd);
+			break;
+		default:
+			return -EINVAL;
+		}
 		return 0;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1646,6 +1715,9 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	prtd->substream = substream;
 	prtd->voice = q6apm_dai_is_voice(graph_id);
 	if (prtd->voice) {
+		hrtimer_setup(&prtd->voice_timer, q6apm_voice_timer,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+		atomic_set(&prtd->voice_running, 0);
 		dev_info(dev, "voice: FE %s id %d opened\n",
 			 cpu_dai->name, graph_id);
 	} else {
@@ -1725,6 +1797,8 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 			snd_soc_substream_to_rtd(substream);
 		struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(soc_prtd, 0);
 
+		atomic_set(&prtd->voice_running, 0);
+		hrtimer_cancel(&prtd->voice_timer);
 		q6apm_voice_cleanup(component, cpu_dai->driver->id, prtd);
 		prtd->graph = NULL;
 		kfree(prtd);
@@ -1754,7 +1828,7 @@ static snd_pcm_uframes_t q6apm_dai_pointer(struct snd_soc_component *component,
 	snd_pcm_uframes_t ptr;
 
 	if (prtd->voice)
-		return 0;
+		return READ_ONCE(prtd->voice_hw_ptr);
 
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
 		int retries = 10;
