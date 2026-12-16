@@ -1,4 +1,4 @@
-/* F0883 voice-tx33 split-path combined graph: 4-proxy-SG combined voice open with TX 0x4447 (EC ref) and 444a->42f4; TX 444a:3->4598:4->42f4:2 is added in the separate non-proxy open
+/* F0883 voice-tx33 15-module probe: 4-proxy-SG combined voice open with TX 0x4447 only (EC ref 4448:3->4447:2->4449:4) plus 444a->42f4->41ae
  * (stock RX 0xb0000044 + 0xb0000040 and TX 0xb000003f + 0xb00000b1,
  * 15 essential modules, logging/optional PP pruned);
  * 25 records, 2208 B, sha256 1844c742814a9eeb81feb9ea1c3030a70a3fc57044c20b05d3c88b6815ede098.
