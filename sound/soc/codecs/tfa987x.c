@@ -184,6 +184,7 @@ struct tfa987x_priv {
 	bool configured;
 	bool running;
 	unsigned int rate;
+	bool receiver;
 };
 
 static const struct regmap_config tfa987x_regmap_config = {
@@ -854,6 +855,23 @@ static int tfa987x_mute(struct tfa987x_priv *priv)
 
 /* --- ASoC ---------------------------------------------------------------- */
 
+static int tfa987x_find_profile(struct tfa987x_priv *priv, const char *want,
+				unsigned int audfs)
+{
+	int i;
+	const char *name;
+
+	for (i = 0; (name = cnt_profile_name(priv, i)); i++) {
+		if (strcasecmp(name, want))
+			continue;
+		if (audfs && cnt_profile_audfs(priv, i) != audfs)
+			continue;
+		return i;
+	}
+
+	return -ENOENT;
+}
+
 static int tfa987x_select_profile(struct tfa987x_priv *priv, unsigned int rate)
 {
 	unsigned int audfs = rate_to_audfs(rate);
@@ -862,6 +880,15 @@ static int tfa987x_select_profile(struct tfa987x_priv *priv, unsigned int rate)
 
 	if ((int)audfs < 0)
 		return -EINVAL;
+
+	/* Voice Call handset: the earpiece chip uses the stock receiver profile. */
+	if (priv->receiver) {
+		i = tfa987x_find_profile(priv, "receiver", audfs);
+		if (i >= 0)
+			return i;
+		dev_warn(priv->dev, "no receiver profile for %u Hz, using speaker\n",
+			 rate);
+	}
 
 	/* Prefer the loudspeaker profile: "speaker" on 0x34, "speakerR" on 0x35. */
 	for (i = 0; (name = cnt_profile_name(priv, i)); i++) {
@@ -882,6 +909,50 @@ static int tfa987x_select_profile(struct tfa987x_priv *priv, unsigned int rate)
 
 	return -EINVAL;
 }
+
+static const char * const tfa987x_profile_text[] = { "speaker", "receiver" };
+static SOC_ENUM_SINGLE_EXT_DECL(tfa987x_profile_enum, tfa987x_profile_text);
+
+static int tfa987x_profile_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&priv->lock);
+	ucontrol->value.enumerated.item[0] = priv->receiver ? 1 : 0;
+	mutex_unlock(&priv->lock);
+
+	return 0;
+}
+
+static int tfa987x_profile_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+	bool receiver, changed;
+
+	if (item >= ARRAY_SIZE(tfa987x_profile_text))
+		return -EINVAL;
+
+	receiver = item == 1;
+	mutex_lock(&priv->lock);
+	changed = priv->receiver != receiver;
+	priv->receiver = receiver;
+	mutex_unlock(&priv->lock);
+
+	dev_info(priv->dev, "TFA Profile control: %s\n",
+		 tfa987x_profile_text[item]);
+
+	return changed;
+}
+
+static const struct snd_kcontrol_new tfa987x_profile_controls[] = {
+	SOC_ENUM_EXT("TFA Profile", tfa987x_profile_enum,
+		     tfa987x_profile_get, tfa987x_profile_put),
+};
 
 static int tfa987x_dai_startup(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
@@ -910,13 +981,14 @@ static int tfa987x_dai_hw_params(struct snd_pcm_substream *substream,
 		 params_channels(params),
 		 snd_pcm_format_width(params_format(params)));
 
+	mutex_lock(&priv->lock);
 	prof = tfa987x_select_profile(priv, rate);
 	if (prof < 0) {
+		mutex_unlock(&priv->lock);
 		dev_err(dai->dev, "no profile for %u Hz\n", rate);
 		return prof;
 	}
 
-	mutex_lock(&priv->lock);
 	priv->profile = prof;
 	priv->rate = rate;
 	/*
@@ -1002,8 +1074,28 @@ static struct snd_soc_dai_driver tfa987x_dai_driver[] = {
 	},
 };
 
+static int tfa987x_component_probe(struct snd_soc_component *component)
+{
+	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+
+	/* One "TFA Profile" control per card: expose it on the earpiece
+	 * amplifier (the chip whose container has the speakerR profile, the
+	 * one at 0x35); the other chip keeps its default speaker profile.
+	 */
+	if (!priv->fw || tfa987x_find_profile(priv, "speakerR", 0) < 0)
+		return 0;
+
+	dev_info(priv->dev, "TFA Profile control on earpiece 0x%02x\n",
+		 priv->addr);
+
+	return snd_soc_add_component_controls(component,
+					      tfa987x_profile_controls,
+					      ARRAY_SIZE(tfa987x_profile_controls));
+}
+
 static const struct snd_soc_component_driver tfa987x_component_driver = {
 	.name = "tfa987x",
+	.probe = tfa987x_component_probe,
 };
 
 /* --- probe --------------------------------------------------------------- */
