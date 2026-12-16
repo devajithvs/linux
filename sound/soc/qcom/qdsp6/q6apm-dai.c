@@ -57,7 +57,7 @@
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
  * identity and memory-map plumbing.  Both front ends share one refcounted
  * paired RX+TX voice graph (F0875): the first stream to prepare starts it
- * (pruned 3-module b000016a SH 480 B + 20-module combined 2,464 B + 1,448 B
+ * (pruned 3-module b000016a SH 480 B + 16-module combined 2,272 B + 1,448 B
  * non-proxy GRAPH_OPEN, VCPM tables, RX VSID + CAL_KEYS, TX channel info,
  * endpoints, RX/TX GRAPH_PREPARE
  * and GRAPH_START); the other stream and repeated prepares only bump the
@@ -104,17 +104,17 @@
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
 /* Combined voice GRAPH_OPEN (F0883): four proxy sub-graphs RX 0xb0000044 +
- * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The 20-module blob restores
- * stock's non-logging TX b00000b1 chain (4447, 444c/d/e, 4598, 4455, 42f4,
- * skipping 4456 DATA_LOGGING; 2,464 B, sha256 322aa28a...); the unexplained
- * 15/16-module timeouts (F0881) were with the stock 14-module 3-SG SH graph
- * (F0881/F0880), which is now pruned to 3 modules/480 B (sha256 2d1efce1...)
- * to free ADSP heap 0x40.
+ * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The SH graph is pruned to 3
+ * modules/480 B (sha256 2d1efce1...) to free ADSP heap 0x40; a 20-module
+ * 2,464 B blob restoring 4447/444c/d/e/4598/4455/42f4 still timed out -110
+ * (boot1), so send the minimum 16-module 2,272 B blob restoring TX 0x4447
+ * (EC ref 4448:3->4447:2->4449:4) and 0x4598 (444a:1->4598:2,
+ * 444a:3->4598:4, 4598:1->42f4:2), sha256 2b0a50c1... .
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 #define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
 
-/* Proxy SGs opened by the combined GRAPH_OPEN (F0883: 2,464 B, RX
+/* Proxy SGs opened by the combined GRAPH_OPEN (F0883: 2,272 B, RX
  * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the non-proxy
  * hardware-endpoint SGs opened by the separate non-proxy open (RX 0xb0000045,
  * TX 0xb0000039, F0869).
@@ -668,7 +668,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2464);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2272);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -689,15 +689,16 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
 	 * port, so APM/VCPM creates one VSID object (F0860). F0881's 15/16-module
 	 * timeouts were opened after the 14-module 3-SG SH graph; the SH graph is
-	 * now pruned to 3 modules/480 B (F0883), freeing ADSP heap 0x40 so the
-	 * 20-module non-logging TX b00000b1 chain fits.
+	 * now pruned to 3 modules/480 B (F0883), freeing ADSP heap 0x40. A
+	 * 20-module 2,464 B blob still timed out -110, so use the minimum
+	 * 16-module blob restoring 4447 and 4598.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined 20-module GRAPH_OPEN %u B status %d\n",
+	dev_info(dev, "voice: RX TX combined 16-module GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
