@@ -57,7 +57,7 @@
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
  * identity and memory-map plumbing.  Both front ends share one refcounted
  * paired RX+TX voice graph (F0875): the first stream to prepare starts it
- * (pruned 3-module b000016a SH 480 B + 15-module combined 2,192 B + 1,536 B
+ * (pruned 3-module b000016a SH 480 B + 15-module combined 2,208 B + 1,536 B
  * non-proxy GRAPH_OPEN, VCPM tables, RX VSID + CAL_KEYS, TX channel info,
  * endpoints, RX/TX GRAPH_PREPARE
  * and GRAPH_START); the other stream and repeated prepares only bump the
@@ -110,14 +110,15 @@
  * 2,208 B 0x4598-only (both edges), 15-module 2,208 B 0x4447-only,
  * 15-module 2,192 B 4598 single-edge and 15-module 2,176 B unconnected
  * 4598 results: 0x4447-only passed while every combined open containing
- * 4598 failed -110. Split the path: combined is the 15-module 2,192 B
- * graph with 0x4447 (no 4598), and 4598 opens in the separate non-proxy
- * GRAPH_OPEN with edges 444a:3->4598:4 and 4598:1->42f4:2.
+ * 4598 failed -110. Split the path: combined is the 15-module 2,208 B
+ * graph with 0x4447, baseline 444a->42f4 and no 4598; 4598 opens in the
+ * separate non-proxy GRAPH_OPEN with edges 444a:3->4598:4 and
+ * 4598:1->42f4:2.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 #define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
 
-/* Proxy SGs opened by the combined GRAPH_OPEN (F0883: 2,192 B, RX
+/* Proxy SGs opened by the combined GRAPH_OPEN (F0883: 2,208 B, RX
  * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the non-proxy
  * hardware-endpoint SGs opened by the separate non-proxy open (RX 0xb0000045,
  * TX 0xb0000039, F0869).
@@ -671,7 +672,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2192);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2208);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
