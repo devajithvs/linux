@@ -90,7 +90,7 @@
 #define VOICE_RX_GPR_PORT	0x2010
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
-#define VOICE_MAP_PROPERTY_FLAG	4	/* APM_MEMORY_MAP_BIT_MASK_IS_OFFSET_MODE */
+#define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
 
 static const u32 voice_rx_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
