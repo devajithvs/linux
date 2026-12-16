@@ -86,6 +86,11 @@
 #define MODULE_IID_SH_4102	0x4102
 #define VOICE_SHARED_GRAPH_ID	22
 #define VOICE_SH_CFG_OFF	0x1800
+#define VOICE_MAP_GPR_PORT	0x2002
+#define VOICE_RX_GPR_PORT	0x2010
+#define VOICE_TX_GPR_PORT	0x2012
+#define VOICE_SH_GPR_PORT	0x2011
+#define VOICE_MAP_PROPERTY_FLAG	4	/* APM_MEMORY_MAP_BIT_MASK_IS_OFFSET_MODE */
 
 static const u32 voice_rx_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
@@ -123,6 +128,7 @@ struct q6apm_voice {
 	bool open;
 	struct q6apm *apm;
 	struct device *dev;
+	struct q6apm_voice *map;
 	gpr_port_t *port;
 	wait_queue_head_t wait;
 	struct gpr_ibasic_rsp_result_t result;
@@ -178,6 +184,7 @@ struct q6apm_dai_rtd {
 	struct q6apm_voice vg;		/* playback: RX graph 20; capture: TX graph 21 */
 	struct q6apm_voice vg_rx;	/* capture paired TX: RX graph 20 */
 	struct q6apm_voice vg_sh;	/* stock shared 3-SG graph b000016a/2d/2e */
+	struct q6apm_voice vg_map;	/* stock static map port 0x2002 */
 };
 
 struct q6apm_dai_data {
@@ -406,6 +413,7 @@ static int q6apm_voice_map(struct q6apm_voice *vg, u32 token,
 			   void **bufp, dma_addr_t *physp, u32 *handlep,
 			   dma_addr_t *addrp, size_t sz)
 {
+	struct q6apm_voice *sender = vg->map ? vg->map : vg;
 	struct apm_shared_map_region_payload *mregions;
 	struct apm_cmd_shared_mem_map_regions *cmd;
 	dma_addr_t map_addr;
@@ -438,15 +446,16 @@ static int q6apm_voice_map(struct q6apm_voice *vg, u32 token,
 	cmd = (void *)pkt + GPR_HDR_SIZE;
 	cmd->mem_pool_id = APM_MEMORY_MAP_SHMEM8_4K_POOL;
 	cmd->num_regions = 1;
-	cmd->property_flag = 0;
+	cmd->property_flag = VOICE_MAP_PROPERTY_FLAG;
 	mregions = (void *)cmd + sizeof(*cmd);
 	mregions->shm_addr_lsw = lower_32_bits(map_addr);
 	mregions->shm_addr_msw = upper_32_bits(map_addr);
 	mregions->mem_size_bytes = sz;
 
-	vg->map_out = handlep;
-	ret = q6apm_voice_send_sync(vg, pkt, APM_CMD_RSP_SHARED_MEM_MAP_REGIONS);
-	vg->map_out = NULL;
+	sender->map_out = handlep;
+	ret = q6apm_voice_send_sync(sender, pkt,
+				    APM_CMD_RSP_SHARED_MEM_MAP_REGIONS);
+	sender->map_out = NULL;
 	kfree(pkt);
 	if (ret) {
 		dma_free_coherent(vg->dev, sz, *bufp, *physp);
@@ -458,6 +467,7 @@ static int q6apm_voice_map(struct q6apm_voice *vg, u32 token,
 static int q6apm_voice_unmap(struct q6apm_voice *vg, u32 token,
 			     u32 *handlep)
 {
+	struct q6apm_voice *sender = vg->map ? vg->map : vg;
 	struct apm_cmd_shared_mem_unmap_regions *cmd;
 	struct gpr_pkt *pkt;
 	int ret;
@@ -474,9 +484,9 @@ static int q6apm_voice_unmap(struct q6apm_voice *vg, u32 token,
 	cmd = (void *)pkt + GPR_HDR_SIZE;
 	cmd->mem_map_handle = *handlep;
 
-	vg->map_out = handlep;
-	ret = q6apm_voice_send_sync(vg, pkt, 0);
-	vg->map_out = NULL;
+	sender->map_out = handlep;
+	ret = q6apm_voice_send_sync(sender, pkt, 0);
+	sender->map_out = NULL;
 	kfree(pkt);
 	return ret;
 }
@@ -603,15 +613,18 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 	vg->graph_id = graph_id;
 	vg->apm = apm;
 	vg->dev = dev;
+	vg->map = sh->map;
 	init_waitqueue_head(&vg->wait);
 	mutex_init(&vg->lock);
-	vg->port = gpr_alloc_port(apm->gdev, dev, q6apm_voice_callback, vg);
+	vg->port = gpr_alloc_port_id(apm->gdev, dev, q6apm_voice_callback, vg,
+				     capture ? VOICE_TX_GPR_PORT : VOICE_RX_GPR_PORT);
 	if (IS_ERR(vg->port)) {
 		ret = PTR_ERR(vg->port);
 		vg->port = NULL;
 		vg->buf = NULL;
 		vg->addr = 0;
 		vg->handle = 0;
+		vg->map = NULL;
 		return ret;
 	}
 	dev_info(dev, "voice: %s GPR src port %#x\n", side, vg->port->id);
@@ -678,6 +691,7 @@ static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
 static void q6apm_voice_shared_teardown(struct device *dev,
 					struct q6apm_voice *vg)
 {
+	struct q6apm_voice *map = vg->map;
 	int ret;
 
 	if (vg->open)
@@ -703,15 +717,20 @@ static void q6apm_voice_shared_teardown(struct device *dev,
 		gpr_free_port(vg->port);
 		vg->port = NULL;
 	}
+	vg->map = NULL;
+	if (map) {
+		if (map->port) {
+			gpr_free_port(map->port);
+			map->port = NULL;
+		}
+		map->map = NULL;
+	}
 }
 
-static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
-				    struct q6apm_dai_data *pdata,
-				    struct q6apm_voice *vg)
+static int q6apm_voice_map_port_start(struct device *dev, struct q6apm *apm,
+				      struct q6apm_dai_data *pdata,
+				      struct q6apm_voice *vg)
 {
-	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
-	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
-	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
 	int ret;
 
 	vg->apm = apm;
@@ -719,7 +738,39 @@ static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
 	vg->sid = pdata->sid;
 	init_waitqueue_head(&vg->wait);
 	mutex_init(&vg->lock);
-	vg->port = gpr_alloc_port(apm->gdev, dev, q6apm_voice_callback, vg);
+	vg->port = gpr_alloc_port_id(apm->gdev, dev, q6apm_voice_callback, vg,
+				     VOICE_MAP_GPR_PORT);
+	if (IS_ERR(vg->port)) {
+		ret = PTR_ERR(vg->port);
+		vg->port = NULL;
+		return ret;
+	}
+	dev_info(dev, "voice: map GPR src port %#x\n", vg->port->id);
+	return 0;
+}
+
+static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
+				    struct q6apm_dai_data *pdata,
+				    struct q6apm_voice *vg,
+				    struct q6apm_voice *map)
+{
+	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
+	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
+	int ret;
+
+	ret = q6apm_voice_map_port_start(dev, apm, pdata, map);
+	if (ret)
+		return ret;
+
+	vg->apm = apm;
+	vg->dev = dev;
+	vg->sid = pdata->sid;
+	vg->map = map;
+	init_waitqueue_head(&vg->wait);
+	mutex_init(&vg->lock);
+	vg->port = gpr_alloc_port_id(apm->gdev, dev, q6apm_voice_callback, vg,
+				     VOICE_SH_GPR_PORT);
 	if (IS_ERR(vg->port)) {
 		ret = PTR_ERR(vg->port);
 		vg->port = NULL;
@@ -886,6 +937,7 @@ static void q6apm_voice_teardown(struct device *dev, int graph_id,
 	vg->buf = NULL;
 	vg->addr = 0;
 	vg->handle = 0;
+	vg->map = NULL;
 }
 
 static int q6apm_voice_endpoint_cfg(struct device *dev,
@@ -992,7 +1044,8 @@ static int q6apm_voice_rx_start(struct snd_soc_component *component,
 	if (!pdata || !apm)
 		return -EINVAL;
 
-	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh);
+	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
+				       &prtd->vg_map);
 	if (ret)
 		goto err;
 	ret = q6apm_voice_open_graph(dev, apm, pdata, vg,
@@ -1048,7 +1101,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	 * b000002e) first; its modules 0x4612/0x4614 are connection endpoints
 	 * of the RX and TX voice graphs (F0845/F0848).
 	 */
-	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh);
+	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
+				       &prtd->vg_map);
 	if (ret)
 		goto err;
 
