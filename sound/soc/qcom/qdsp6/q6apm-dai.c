@@ -2,6 +2,7 @@
 // Copyright (c) 2021, Linaro Limited
 
 #include <linux/init.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -1117,6 +1118,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	ret = q6apm_voice_register_vcpm(dev, rx, false);
 	if (ret)
 		goto err;
+	msleep(150);
 	ret = q6apm_voice_open_graph(dev, apm, pdata, tx,
 				     VOICE_DAI_ID_CAPTURE, true, &prtd->vg_sh);
 	if (ret)
