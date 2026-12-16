@@ -21,6 +21,7 @@
 #include "voice_vcpm_blob.h"
 #include "voice_tx_blob.h"
 #include "voice_tx_vcpm_blob.h"
+#include "voice_combined_blob.h"
 
 #define DRV_NAME "q6apm-dai"
 #define POS_BUFFER_BYTES	4096
@@ -91,10 +92,12 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Stock combined voice GRAPH_OPEN: vg_open_spf || vg_tx_open_spf, 6,968 B,
- * array sha256 afc147315b0bbb1dd9683291a9de3d5664ca79de011814224c54b8406d9d4ed2.
+/* Reduced combined voice GRAPH_OPEN (F0864): the five proxy sub-graphs only
+ * (RX 0xb0000044/41/40 + TX 0xb000003f/b1), 23 RX + 15 TX = 38 records,
+ * 5,536 B, array sha256
+ * 47e1944f8863c577aad4ae4b4ec876a8505ed234dbd588d197b65f15f63683e8.
  */
-#define VOICE_OPEN_COMBINED_LEN	(VG_OPEN_LEN + VG_TX_OPEN_LEN)
+#define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 
 static const u32 voice_rx_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
@@ -102,6 +105,14 @@ static const u32 voice_rx_sg[] = {
 
 static const u32 voice_tx_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039,
+};
+
+static const u32 voice_rx_proxy_sg[] = {
+	0xb0000044, 0xb0000041, 0xb0000040,
+};
+
+static const u32 voice_tx_proxy_sg[] = {
+	0xb000003f, 0xb00000b1,
 };
 
 static const u32 voice_sh_sg[] = {
@@ -698,7 +709,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 6968);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 5536);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -715,12 +726,11 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One combined 7-SG stock GRAPH_OPEN (RX 3,264 B + TX 3,704 B) sent
-	 * via the RX port, so APM/VCPM creates one VSID object (F0860).
+	/* One combined 5-SG reduced GRAPH_OPEN (5,536 B, F0864) sent via the
+	 * RX port, so APM/VCPM creates one VSID object (F0860).
 	 */
-	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_spf, VG_OPEN_LEN);
-	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF + VG_OPEN_LEN,
-	       vg_tx_open_spf, VG_TX_OPEN_LEN);
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
+	       VG_OPEN_COMBINED_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_LEN);
@@ -1002,11 +1012,10 @@ static void q6apm_voice_deregister_vcpm(struct device *dev,
 	}
 }
 
-static void q6apm_voice_teardown(struct device *dev, int graph_id,
-				 struct q6apm_voice *vg, bool capture)
+static void q6apm_voice_teardown_sgs(struct device *dev, int graph_id,
+				     struct q6apm_voice *vg, bool capture,
+				     const u32 *sgs, int nsg)
 {
-	const u32 *sgs = capture ? voice_tx_sg : voice_rx_sg;
-	int nsg = capture ? ARRAY_SIZE(voice_tx_sg) : ARRAY_SIZE(voice_rx_sg);
 	const char *side = capture ? "TX" : "RX";
 	int ret;
 
@@ -1038,6 +1047,15 @@ static void q6apm_voice_teardown(struct device *dev, int graph_id,
 	vg->addr = 0;
 	vg->handle = 0;
 	vg->map = NULL;
+}
+
+static void q6apm_voice_teardown(struct device *dev, int graph_id,
+				 struct q6apm_voice *vg, bool capture)
+{
+	q6apm_voice_teardown_sgs(dev, graph_id, vg, capture,
+				 capture ? voice_tx_sg : voice_rx_sg,
+				 capture ? ARRAY_SIZE(voice_tx_sg) :
+					   ARRAY_SIZE(voice_rx_sg));
 }
 
 static int q6apm_voice_endpoint_cfg(struct device *dev,
@@ -1199,23 +1217,17 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 
 	/* Stock opens the shared 3-SG graph (b000016a,b000002d,b000002e)
 	 * first so its modules 0x4612/0x4614 exist as connection endpoints
-	 * of the RX and TX voice graphs (F0845/F0848), but F0862 tests
-	 * deferring its post-open SET_CFG, module params and GRAPH_START
-	 * until after the combined RX+TX graph is open and configured.
+	 * of the RX and TX voice graphs (F0845/F0848).
 	 */
-	ret = q6apm_voice_shared_open(dev, apm, pdata, &prtd->vg_sh,
-				      &prtd->vg_map);
+	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
+				       &prtd->vg_map);
 	if (ret)
 		goto err;
 
-	/* One combined 7-SG stock GRAPH_OPEN (RX 3,264 B + TX 3,704 B) via
-	 * the RX port, then each side's post-open SET_CFG.
+	/* One combined 5-SG reduced GRAPH_OPEN (5,536 B, F0864) via the RX
+	 * port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
-	if (ret)
-		goto err;
-
-	ret = q6apm_voice_shared_cfg_start(dev, &prtd->vg_sh);
 	if (ret)
 		goto err;
 
@@ -1274,8 +1286,12 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	return 0;
 
 err:
-	q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, rx, false);
-	q6apm_voice_teardown(dev, VOICE_DAI_ID_CAPTURE, tx, true);
+	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK, rx, false,
+				 voice_rx_proxy_sg,
+				 ARRAY_SIZE(voice_rx_proxy_sg));
+	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
+				 voice_tx_proxy_sg,
+				 ARRAY_SIZE(voice_tx_proxy_sg));
 	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
 	return ret;
 }
@@ -1299,8 +1315,14 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 	struct device *dev = component->dev;
 
 	if (graph_id == VOICE_DAI_ID_CAPTURE) {
-		q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, &prtd->vg_rx, false);
-		q6apm_voice_teardown(dev, VOICE_DAI_ID_CAPTURE, &prtd->vg, true);
+		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
+					 &prtd->vg_rx, false,
+					 voice_rx_proxy_sg,
+					 ARRAY_SIZE(voice_rx_proxy_sg));
+		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE,
+					 &prtd->vg, true,
+					 voice_tx_proxy_sg,
+					 ARRAY_SIZE(voice_tx_proxy_sg));
 	} else {
 		q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, &prtd->vg, false);
 	}
