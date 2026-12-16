@@ -1106,19 +1106,19 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* Stock paired order: open RX graph 20 and register its VCPM tables,
-	 * then open TX graph 21 and register its VCPM tables, before any VSID
-	 * configuration.
+	/* Stock paired order: open RX graph 20, then TX graph 21 (each with
+	 * its post-open SET_CFG), then register both graphs' VCPM tables
+	 * before any VSID configuration.
 	 */
 	ret = q6apm_voice_open_graph(dev, apm, pdata, rx,
 				     VOICE_DAI_ID_PLAYBACK, false, &prtd->vg_sh);
 	if (ret)
 		goto err;
-	ret = q6apm_voice_register_vcpm(dev, rx, false);
-	if (ret)
-		goto err;
 	ret = q6apm_voice_open_graph(dev, apm, pdata, tx,
 				     VOICE_DAI_ID_CAPTURE, true, &prtd->vg_sh);
+	if (ret)
+		goto err;
+	ret = q6apm_voice_register_vcpm(dev, rx, false);
 	if (ret)
 		goto err;
 	ret = q6apm_voice_register_vcpm(dev, tx, true);
