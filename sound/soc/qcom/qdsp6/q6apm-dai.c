@@ -665,7 +665,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2256);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2208);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -684,16 +684,17 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 
 	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0881: RX
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
-	 * port, so APM/VCPM creates one VSID object (F0860). F0881 keeps the
-	 * 14-module 2,144 B graph plus the TX sibling 0x4598 and EC-ref MFC
-	 * 0x4447: 16 modules, 2,256 B, 444a:1->4598:2->42f4:2->41ae:2.
+	 * port, so APM/VCPM creates one VSID object (F0860). The 16-module
+	 * 2,256 B graph with 0x4598 and EC-ref MFC 0x4447 timed out -110 on the
+	 * ADSP heap (boot1); boot2 drops 0x4447 and splices 4448:3->4449:4
+	 * directly: 15 modules, 2,208 B, 444a:1->4598:2->42f4:2->41ae:2.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined 16-module GRAPH_OPEN %u B status %d\n",
+	dev_info(dev, "voice: RX TX combined 15-module GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
