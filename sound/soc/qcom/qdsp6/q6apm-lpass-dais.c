@@ -27,6 +27,8 @@ struct q6apm_lpass_dai_data {
 	struct clk *sec_mi2s_ibit;
 };
 
+static struct q6apm_lpass_dai_data *q6apm_lpass_data;
+
 static int q6dma_set_channel_map(struct snd_soc_dai *dai,
 				 unsigned int tx_num,
 				 const unsigned int *tx_ch_mask,
@@ -152,23 +154,54 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
  * hw_params (audio-kernel asoc/msm_common.c, get_mi2s_clk_id() and
  * msm_common_snd_hw_params()), with rate * channels * slot width.
  */
+static int q6apm_sec_mi2s_ibit_enable(struct clk *clk, unsigned int rate,
+				      unsigned int channels,
+				      unsigned int bit_width)
+{
+	int ret;
+
+	if (!clk)
+		return 0;
+
+	/* A 24-bit sample is carried in a 32-bit slot */
+	ret = clk_set_rate(clk, rate * channels * (bit_width > 16 ? 32 : 16));
+	if (ret)
+		return ret;
+
+	return clk_prepare_enable(clk);
+}
+
 static int q6i2s_ibit_enable(struct snd_soc_dai *dai, unsigned int rate,
 			     unsigned int channels, unsigned int bit_width)
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
-	int ret;
 
-	if (dai->id != SECONDARY_MI2S_RX || !dai_data->sec_mi2s_ibit)
+	if (dai->id != SECONDARY_MI2S_RX)
 		return 0;
 
-	/* A 24-bit sample is carried in a 32-bit slot */
-	ret = clk_set_rate(dai_data->sec_mi2s_ibit,
-			   rate * channels * (bit_width > 16 ? 32 : 16));
-	if (ret)
-		return ret;
-
-	return clk_prepare_enable(dai_data->sec_mi2s_ibit);
+	return q6apm_sec_mi2s_ibit_enable(dai_data->sec_mi2s_ibit, rate,
+					  channels, bit_width);
 }
+
+int q6apm_lpass_sec_mi2s_clk_enable(unsigned int rate, unsigned int channels,
+				    unsigned int bit_width)
+{
+	if (!q6apm_lpass_data)
+		return 0;
+
+	return q6apm_sec_mi2s_ibit_enable(q6apm_lpass_data->sec_mi2s_ibit,
+					  rate, channels, bit_width);
+}
+EXPORT_SYMBOL_GPL(q6apm_lpass_sec_mi2s_clk_enable);
+
+void q6apm_lpass_sec_mi2s_clk_disable(void)
+{
+	if (!q6apm_lpass_data || !q6apm_lpass_data->sec_mi2s_ibit)
+		return;
+
+	clk_disable_unprepare(q6apm_lpass_data->sec_mi2s_ibit);
+}
+EXPORT_SYMBOL_GPL(q6apm_lpass_sec_mi2s_clk_disable);
 
 static int q6i2s_hw_params(struct snd_pcm_substream *substream,
 			   struct snd_pcm_hw_params *params, struct snd_soc_dai *dai)
@@ -369,6 +402,7 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
 				     "unable to get the secondary MI2S bit clock\n");
 
 	dev_set_drvdata(dev, dai_data);
+	q6apm_lpass_data = dai_data;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.q6i2s_ops = &q6i2s_ops;

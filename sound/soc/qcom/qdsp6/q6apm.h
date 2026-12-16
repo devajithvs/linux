@@ -166,4 +166,9 @@ int q6apm_push_pull_config(struct q6apm_graph *graph, phys_addr_t bphys,
 			   phys_addr_t pphys, uint32_t size);
 
 int q6apm_register_watermark_event(struct q6apm_graph *graph, int watermark_bytes, int num_levels);
+
+/* Secondary MI2S bit clock vote used by the hostless voice FEs. */
+int q6apm_lpass_sec_mi2s_clk_enable(unsigned int rate, unsigned int channels,
+				    unsigned int bit_width);
+void q6apm_lpass_sec_mi2s_clk_disable(void);
 #endif /* __APM_GRAPH_ */
