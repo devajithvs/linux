@@ -92,10 +92,10 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Reduced combined voice GRAPH_OPEN (F0864): the five proxy sub-graphs only
- * (RX 0xb0000044/41/40 + TX 0xb000003f/b1), 23 RX + 15 TX = 38 records,
- * 5,536 B, array sha256
- * 47e1944f8863c577aad4ae4b4ec876a8505ed234dbd588d197b65f15f63683e8.
+/* Minimal combined voice GRAPH_OPEN (F0866/F0864): one RX proxy sub-graph
+ * 0xb0000044 + one TX proxy sub-graph 0xb000003f, 12 records, 2,080 B,
+ * array sha256
+ * 2b18c03fb9d9559d6cffbffa5d21f8be669a5c2fad365a3abd00407bdb0628c6.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 
@@ -108,11 +108,11 @@ static const u32 voice_tx_sg[] = {
 };
 
 static const u32 voice_rx_proxy_sg[] = {
-	0xb0000044, 0xb0000041, 0xb0000040,
+	0xb0000044,
 };
 
 static const u32 voice_tx_proxy_sg[] = {
-	0xb000003f, 0xb00000b1,
+	0xb000003f,
 };
 
 static const u32 voice_sh_sg[] = {
@@ -709,7 +709,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 5536);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2080);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -726,7 +726,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One combined 5-SG reduced GRAPH_OPEN (5,536 B, F0864) sent via the
+	/* One combined 2-SG minimal GRAPH_OPEN (2,080 B, F0866) sent via the
 	 * RX port, so APM/VCPM creates one VSID object (F0860).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
@@ -1224,7 +1224,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* One combined 5-SG reduced GRAPH_OPEN (5,536 B, F0864) via the RX
+	/* One combined 2-SG minimal GRAPH_OPEN (2,080 B, F0866) via the RX
 	 * port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
