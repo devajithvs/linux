@@ -665,7 +665,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2144);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2256);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -682,21 +682,18 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880: RX 0xb0000044 +
-	 * 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX port, so
-	 * APM/VCPM creates one VSID object (F0860). The full 20-module
-	 * 2,432 B blob exceeds the ADSP default-heap envelope: boot
-	 * voice-tx31 sent it first, its GRAPH_OPEN timed out -110 after 5 s
-	 * and left the APM heap wedged so a same-boot retry got status 18.
-	 * Use the clean 14-module 2,144 B fallback (keep 0x42f4 with
-	 * 444a:1->42f4:2->41ae:2) directly so the first prepare succeeds.
+	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0881: RX
+	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
+	 * port, so APM/VCPM creates one VSID object (F0860). F0881 keeps the
+	 * 14-module 2,144 B graph plus the TX sibling 0x4598 and EC-ref MFC
+	 * 0x4447: 16 modules, 2,256 B, 444a:1->4598:2->42f4:2->41ae:2.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined fallback GRAPH_OPEN %u B status %d\n",
+	dev_info(dev, "voice: RX TX combined 16-module GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
@@ -1280,6 +1277,7 @@ static int q6apm_voice_tx_start(struct snd_soc_component *component,
 	struct snd_soc_dai *dai;
 	int n = rtd->dai_link->num_codecs;
 	int i, started = 0, hwparam = 0, ret;
+	bool dapm_started = false;
 
 	q6apm_voice_params_init(&params, 48000, 2, SNDRV_PCM_FORMAT_S16_LE);
 
@@ -1310,6 +1308,10 @@ static int q6apm_voice_tx_start(struct snd_soc_component *component,
 		hwparam++;
 	}
 
+	/* Power TX_SWR_CLK and the ADCs before sdw_enable_stream(). */
+	snd_soc_dapm_stream_event(rtd, SNDRV_PCM_STREAM_CAPTURE,
+				  SND_SOC_DAPM_STREAM_START);
+	dapm_started = true;
 	voice_shared.sdw_prepared = false;
 	ret = qcom_snd_sdw_prepare(sub, &voice_shared.sdw_prepared);
 	if (ret) {
@@ -1317,14 +1319,14 @@ static int q6apm_voice_tx_start(struct snd_soc_component *component,
 		goto err;
 	}
 
-	snd_soc_dapm_stream_event(rtd, SNDRV_PCM_STREAM_CAPTURE,
-				  SND_SOC_DAPM_STREAM_START);
 	for (i = 0; i < n; i++)
 		snd_soc_dai_digital_mute(snd_soc_rtd_to_codec(rtd, i), 0,
 					 SNDRV_PCM_STREAM_CAPTURE);
 	return 0;
 
 err:
+	if (dapm_started)
+		snd_soc_dapm_stream_stop(rtd, SNDRV_PCM_STREAM_CAPTURE);
 	qcom_snd_sdw_hw_free(sub, &voice_shared.sdw_prepared);
 	q6apm_voice_rx_release(rtd, sub, started, hwparam, 0);
 	qcom_snd_sdw_shutdown(sub);
