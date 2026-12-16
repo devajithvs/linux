@@ -16,8 +16,11 @@
 #include <asm/div64.h>
 #include <asm/dma.h>
 #include <linux/dma-mapping.h>
+#include <linux/pm_runtime.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include <sound/pcm_params.h>
 #include "q6apm.h"
+#include "../sdw.h"
 #include "voice_open_blob.h"
 #include "voice_vcpm_blob.h"
 #include "voice_tx_blob.h"
@@ -173,6 +176,14 @@ static struct {
 	struct q6apm_voice tx;
 	struct q6apm_voice sh;
 	struct q6apm_voice map;
+	/* Linux-side BE codecs/clocks/DAPM driven with the paired graph */
+	bool linux_started;
+	bool amp_up;
+	bool sdw_prepared;
+	struct snd_soc_pcm_runtime *rx_rtd;
+	struct snd_pcm_substream *rx_sub;
+	struct snd_soc_pcm_runtime *tx_rtd;
+	struct snd_pcm_substream *tx_sub;
 } voice_shared = {
 	.lock = __MUTEX_INITIALIZER(voice_shared.lock),
 };
@@ -1162,6 +1173,327 @@ static int q6apm_voice_cmd(struct device *dev, struct q6apm_voice *vg,
 	return ret;
 }
 
+/*
+ * The hostless voice graph owns the DSP endpoints (I2S sink on the secondary
+ * MI2S and the codec DMA source on TX_CODEC_DMA_TX_3), so the normal DPCM BE
+ * links never run to power the Linux-side TFA9873 pair, the WCD937x ADCs, the
+ * SoundWire TX master or the TX macro.  Drive those existing BE DAIs and codec
+ * DAIs directly off the shared voice graph lifetime, without opening any
+ * MultiMedia or BE DSP graph.
+ */
+static struct snd_soc_pcm_runtime *
+q6apm_voice_find_rtd(struct snd_soc_card *card, int cpu_id)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(card, rtd) {
+		if (rtd->dai_link->num_cpus != 1)
+			continue;
+		if (snd_soc_rtd_to_cpu(rtd, 0)->id == cpu_id)
+			return rtd;
+	}
+	return NULL;
+}
+
+static void q6apm_voice_params_init(struct snd_pcm_hw_params *params,
+				    unsigned int rate, unsigned int channels,
+				    snd_pcm_format_t format)
+{
+	struct snd_interval *rate_i, *chan_i;
+
+	memset(params, 0, sizeof(*params));
+	params_set_format(params, format);
+	rate_i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	rate_i->min = rate_i->max = rate;
+	chan_i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	chan_i->min = chan_i->max = channels;
+}
+
+static int q6apm_voice_dai_trigger(struct snd_soc_dai *dai,
+				   struct snd_pcm_substream *substream, int cmd)
+{
+	if (!dai->driver->ops || !dai->driver->ops->trigger)
+		return 0;
+	return dai->driver->ops->trigger(substream, cmd, dai);
+}
+
+static int q6apm_voice_rtd_pm_get(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *component;
+	int i;
+
+	for (i = 0; i < rtd->num_components; i++) {
+		int ret;
+
+		component = rtd->components[i];
+		ret = pm_runtime_get_sync(component->dev);
+		if (ret < 0 && ret != -EACCES) {
+			pm_runtime_put_noidle(component->dev);
+			while (--i >= 0)
+				pm_runtime_put_autosuspend(rtd->components[i]->dev);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void q6apm_voice_rtd_pm_put(struct snd_soc_pcm_runtime *rtd)
+{
+	int i;
+
+	for (i = 0; i < rtd->num_components; i++)
+		pm_runtime_put_autosuspend(rtd->components[i]->dev);
+}
+
+static void q6apm_voice_rx_release(struct snd_soc_pcm_runtime *rtd,
+				   struct snd_pcm_substream *sub,
+				   int started, int hwparam, int triggered)
+{
+	int i;
+
+	for (i = triggered - 1; i >= 0; i--)
+		q6apm_voice_dai_trigger(snd_soc_rtd_to_codec(rtd, i), sub,
+					SNDRV_PCM_TRIGGER_STOP);
+	for (i = hwparam - 1; i >= 0; i--)
+		snd_soc_dai_hw_free(snd_soc_rtd_to_codec(rtd, i), sub, 0);
+	for (i = started - 1; i >= 0; i--)
+		snd_soc_dai_shutdown(snd_soc_rtd_to_codec(rtd, i), sub, 0);
+}
+
+static int q6apm_voice_rx_start(struct device *dev,
+				struct snd_soc_pcm_runtime *rtd,
+				struct snd_pcm_substream *sub)
+{
+	struct snd_pcm_hw_params params;
+	struct snd_soc_dai *dai;
+	int n = rtd->dai_link->num_codecs;
+	int i, started = 0, hwparam = 0, triggered = 0, ret;
+
+	q6apm_voice_params_init(&params, 48000, 2, SNDRV_PCM_FORMAT_S32_LE);
+
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		ret = snd_soc_dai_startup(dai, sub);
+		if (ret) {
+			dev_err(dev, "voice: RX %s startup failed %d\n",
+				dai->name, ret);
+			goto err;
+		}
+		started++;
+	}
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		ret = snd_soc_dai_hw_params(dai, sub, &params);
+		if (ret) {
+			dev_err(dev, "voice: RX %s hw_params failed %d\n",
+				dai->name, ret);
+			goto err;
+		}
+		hwparam++;
+	}
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		ret = q6apm_voice_dai_trigger(dai, sub,
+					      SNDRV_PCM_TRIGGER_START);
+		if (ret) {
+			dev_err(dev, "voice: RX %s unmute failed %d\n",
+				dai->name, ret);
+			goto err;
+		}
+		triggered++;
+	}
+	dev_info(dev, "voice: Linux RX amps unmuted\n");
+	return 0;
+err:
+	q6apm_voice_rx_release(rtd, sub, started, hwparam, triggered);
+	return ret;
+}
+
+static int q6apm_voice_tx_start(struct snd_soc_component *component,
+				struct snd_soc_pcm_runtime *rtd,
+				struct snd_pcm_substream *sub)
+{
+	struct device *dev = component->dev;
+	struct snd_pcm_hw_params params;
+	struct snd_soc_dai *dai;
+	int n = rtd->dai_link->num_codecs;
+	int i, started = 0, hwparam = 0, ret;
+
+	q6apm_voice_params_init(&params, 48000, 2, SNDRV_PCM_FORMAT_S16_LE);
+
+	ret = qcom_snd_sdw_startup(sub);
+	if (ret) {
+		dev_err(dev, "voice: TX soundwire startup failed %d\n", ret);
+		return ret;
+	}
+
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		ret = snd_soc_dai_startup(dai, sub);
+		if (ret) {
+			dev_err(dev, "voice: TX %s startup failed %d\n",
+				dai->name, ret);
+			goto err;
+		}
+		started++;
+	}
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		ret = snd_soc_dai_hw_params(dai, sub, &params);
+		if (ret) {
+			dev_err(dev, "voice: TX %s hw_params failed %d\n",
+				dai->name, ret);
+			goto err;
+		}
+		hwparam++;
+	}
+
+	voice_shared.sdw_prepared = false;
+	ret = qcom_snd_sdw_prepare(sub, &voice_shared.sdw_prepared);
+	if (ret) {
+		dev_err(dev, "voice: TX soundwire prepare failed %d\n", ret);
+		goto err;
+	}
+
+	snd_soc_dapm_stream_event(rtd, SNDRV_PCM_STREAM_CAPTURE,
+				  SND_SOC_DAPM_STREAM_START);
+	for (i = 0; i < n; i++)
+		snd_soc_dai_digital_mute(snd_soc_rtd_to_codec(rtd, i), 0,
+					 SNDRV_PCM_STREAM_CAPTURE);
+	return 0;
+
+err:
+	qcom_snd_sdw_hw_free(sub, &voice_shared.sdw_prepared);
+	q6apm_voice_rx_release(rtd, sub, started, hwparam, 0);
+	qcom_snd_sdw_shutdown(sub);
+	return ret;
+}
+
+static void q6apm_voice_tx_stop(struct snd_soc_pcm_runtime *rtd,
+				struct snd_pcm_substream *sub)
+{
+	struct snd_soc_dai *dai;
+	int n = rtd->dai_link->num_codecs;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		dai = snd_soc_rtd_to_codec(rtd, i);
+		snd_soc_dai_digital_mute(dai, 1, SNDRV_PCM_STREAM_CAPTURE);
+	}
+	snd_soc_dapm_stream_stop(rtd, SNDRV_PCM_STREAM_CAPTURE);
+	qcom_snd_sdw_hw_free(sub, &voice_shared.sdw_prepared);
+	for (i = n - 1; i >= 0; i--)
+		snd_soc_dai_hw_free(snd_soc_rtd_to_codec(rtd, i), sub, 0);
+	for (i = n - 1; i >= 0; i--)
+		snd_soc_dai_shutdown(snd_soc_rtd_to_codec(rtd, i), sub, 0);
+	qcom_snd_sdw_shutdown(sub);
+}
+
+static int q6apm_voice_linux_start(struct snd_soc_component *component)
+{
+	struct snd_soc_card *card = component->card;
+	struct device *dev = component->dev;
+	struct snd_soc_pcm_runtime *rx_rtd, *tx_rtd;
+	struct snd_pcm_substream *rx_sub, *tx_sub;
+	int ret;
+
+	if (!card)
+		return -EINVAL;
+
+	rx_rtd = q6apm_voice_find_rtd(card, SECONDARY_MI2S_RX);
+	tx_rtd = q6apm_voice_find_rtd(card, TX_CODEC_DMA_TX_3);
+	if (!rx_rtd || !tx_rtd) {
+		dev_err(dev, "voice: Linux BE links missing (rx=%d tx=%d)\n",
+			rx_rtd != NULL, tx_rtd != NULL);
+		return -ENODEV;
+	}
+	rx_sub = snd_soc_dpcm_get_substream(rx_rtd,
+					    SNDRV_PCM_STREAM_PLAYBACK);
+	tx_sub = snd_soc_dpcm_get_substream(tx_rtd,
+					    SNDRV_PCM_STREAM_CAPTURE);
+	if (!rx_sub || !tx_sub) {
+		dev_err(dev, "voice: Linux BE substreams missing\n");
+		return -EINVAL;
+	}
+
+	ret = q6apm_lpass_sec_mi2s_clk_enable(48000, 2, 32);
+	if (ret) {
+		dev_err(dev, "voice: secondary MI2S clock vote failed %d\n", ret);
+		return ret;
+	}
+
+	ret = q6apm_voice_rtd_pm_get(rx_rtd);
+	if (ret)
+		goto err_clk;
+	ret = q6apm_voice_rx_start(dev, rx_rtd, rx_sub);
+	if (ret)
+		goto err_pm_rx;
+
+	ret = q6apm_voice_rtd_pm_get(tx_rtd);
+	if (ret)
+		goto err_rx;
+	ret = q6apm_voice_tx_start(component, tx_rtd, tx_sub);
+	if (ret)
+		goto err_pm_tx;
+
+	voice_shared.rx_rtd = rx_rtd;
+	voice_shared.rx_sub = rx_sub;
+	voice_shared.tx_rtd = tx_rtd;
+	voice_shared.tx_sub = tx_sub;
+	voice_shared.amp_up = true;
+	voice_shared.linux_started = true;
+	dev_info(dev, "voice: Linux RX/TX codec path started\n");
+	return 0;
+
+err_pm_tx:
+	q6apm_voice_rtd_pm_put(tx_rtd);
+err_rx:
+	q6apm_voice_rx_release(rx_rtd, rx_sub,
+			       rx_rtd->dai_link->num_codecs,
+			       rx_rtd->dai_link->num_codecs,
+			       rx_rtd->dai_link->num_codecs);
+err_pm_rx:
+	q6apm_voice_rtd_pm_put(rx_rtd);
+err_clk:
+	q6apm_lpass_sec_mi2s_clk_disable();
+	return ret;
+}
+
+static void q6apm_voice_linux_stop(struct snd_soc_component *component)
+{
+	struct snd_soc_pcm_runtime *rx_rtd, *tx_rtd;
+	struct snd_pcm_substream *rx_sub, *tx_sub;
+
+	if (!voice_shared.linux_started)
+		return;
+
+	rx_rtd = voice_shared.rx_rtd;
+	rx_sub = voice_shared.rx_sub;
+	tx_rtd = voice_shared.tx_rtd;
+	tx_sub = voice_shared.tx_sub;
+
+	if (tx_rtd && tx_sub) {
+		q6apm_voice_tx_stop(tx_rtd, tx_sub);
+		q6apm_voice_rtd_pm_put(tx_rtd);
+	}
+	if (rx_rtd && rx_sub) {
+		int n = rx_rtd->dai_link->num_codecs;
+		int triggered = voice_shared.amp_up ? n : 0;
+
+		if (voice_shared.amp_up)
+			dev_info(component->dev, "voice: Linux RX amps muted\n");
+		q6apm_voice_rx_release(rx_rtd, rx_sub, n, n, triggered);
+		q6apm_voice_rtd_pm_put(rx_rtd);
+	}
+	voice_shared.rx_rtd = NULL;
+	voice_shared.rx_sub = NULL;
+	voice_shared.tx_rtd = NULL;
+	voice_shared.tx_sub = NULL;
+	voice_shared.amp_up = false;
+	voice_shared.linux_started = false;
+	dev_info(component->dev, "voice: Linux RX/TX codec path stopped\n");
+}
+
 static int q6apm_voice_paired_start(struct snd_soc_component *component)
 {
 	struct q6apm_dai_data *pdata;
@@ -1253,6 +1585,12 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
+
+	ret = q6apm_voice_linux_start(component);
+	if (ret) {
+		dev_err(dev, "voice: Linux codec power-up failed %d\n", ret);
+		goto err;
+	}
 	return 0;
 
 err:
@@ -1312,6 +1650,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 		mutex_unlock(&voice_shared.lock);
 		return;
 	}
+	q6apm_voice_linux_stop(component);
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
 				 &voice_shared.rx, false,
 				 voice_rx_paired_sg,
@@ -1321,6 +1660,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
 	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
+	q6apm_lpass_sec_mi2s_clk_disable();
 	mutex_unlock(&voice_shared.lock);
 }
 
