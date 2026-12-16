@@ -28,6 +28,7 @@
 #include "voice_combined_blob.h"
 #include "voice_combined_fallback_blob.h"
 #include "voice_nonproxy_blob.h"
+#include "voice_sh_min_blob.h"
 
 #define DRV_NAME "q6apm-dai"
 #define POS_BUFFER_BYTES	4096
@@ -56,8 +57,9 @@
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
  * identity and memory-map plumbing.  Both front ends share one refcounted
  * paired RX+TX voice graph (F0875): the first stream to prepare starts it
- * (shared 3-SG graph, 2,096 B combined + 1,376 B non-proxy GRAPH_OPEN, VCPM
- * tables, RX VSID + CAL_KEYS, TX channel info, endpoints, RX/TX GRAPH_PREPARE
+ * (pruned 3-module b000016a SH 480 B + 20-module combined 2,464 B + 1,448 B
+ * non-proxy GRAPH_OPEN, VCPM tables, RX VSID + CAL_KEYS, TX channel info,
+ * endpoints, RX/TX GRAPH_PREPARE
  * and GRAPH_START); the other stream and repeated prepares only bump the
  * refcount and return 0, and teardown runs when the last stream closes.  Each
  * stream keeps its own hrtimer for its hw pointer.
@@ -94,7 +96,6 @@
 #define MODULE_IID_MFC_0	0x465b
 #define MODULE_IID_MFC_1	0x41dd
 #define MODULE_IID_I2S_SINK	0x4023
-#define MODULE_IID_SH_4102	0x4102
 #define VOICE_SHARED_GRAPH_ID	22
 #define VOICE_SH_CFG_OFF	0x1800
 #define VOICE_MAP_GPR_PORT	0x2002
@@ -102,19 +103,21 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Combined voice GRAPH_OPEN (F0880): four proxy sub-graphs RX 0xb0000044 +
- * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The full 20-module blob
- * restores stock's non-logging TX b00000b1 chain 444c..4456/42f4 (2,432 B,
- * sha256 62698b14...); the 14-module fallback keeps 0x42f4 with the direct
- * splice 444a->42f4->41ae (2,144 B, sha256 e9cd0ed3...).
+/* Combined voice GRAPH_OPEN (F0883): four proxy sub-graphs RX 0xb0000044 +
+ * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The 20-module blob restores
+ * stock's non-logging TX b00000b1 chain (4447, 444c/d/e, 4598, 4455, 42f4,
+ * skipping 4456 DATA_LOGGING; 2,464 B, sha256 322aa28a...); the unexplained
+ * 15/16-module timeouts (F0881) were with the stock 14-module 3-SG SH graph
+ * (F0881/F0880), which is now pruned to 3 modules/480 B (sha256 2d1efce1...)
+ * to free ADSP heap 0x40.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 #define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
 
-/* Proxy SGs opened by the combined GRAPH_OPEN (F0880: 2,432 B full / 2,144 B
- * fallback, RX 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the
- * non-proxy hardware-endpoint SGs opened by the separate non-proxy open
- * (RX 0xb0000045, TX 0xb0000039, F0869).
+/* Proxy SGs opened by the combined GRAPH_OPEN (F0883: 2,464 B, RX
+ * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) plus the non-proxy
+ * hardware-endpoint SGs opened by the separate non-proxy open (RX 0xb0000045,
+ * TX 0xb0000039, F0869).
  */
 static const u32 voice_rx_paired_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000040,
@@ -125,7 +128,7 @@ static const u32 voice_tx_paired_sg[] = {
 };
 
 static const u32 voice_sh_sg[] = {
-	0xb000016a, 0xb000002d, 0xb000002e,
+	0xb000016a,
 };
 
 static bool q6apm_voice_sg_in(const u32 *sgs, int nsg, u32 sg)
@@ -665,7 +668,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	int ret;
 
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2432);
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2144);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2464);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -682,19 +685,19 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0882: RX
+	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0882/F0883: RX
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
-	 * port, so APM/VCPM creates one VSID object (F0860). F0881 proved the
-	 * 15/16-module 2,208-2,256 B graphs all time out -110 on this SPF heap
-	 * state; restore the measured 14-module 2,144 B graph (444a:1->42f4:2
-	 * ->41ae:2) and keep only the TX DAPM-before-SDW reorder fix.
+	 * port, so APM/VCPM creates one VSID object (F0860). F0881's 15/16-module
+	 * timeouts were opened after the 14-module 3-SG SH graph; the SH graph is
+	 * now pruned to 3 modules/480 B (F0883), freeing ADSP heap 0x40 so the
+	 * 20-module non-logging TX b00000b1 chain fits.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
 				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined 14-module GRAPH_OPEN %u B status %d\n",
+	dev_info(dev, "voice: RX TX combined 20-module GRAPH_OPEN %u B status %d\n",
 		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
@@ -844,12 +847,14 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 	dev_info(dev, "voice: SH shared map handle %#x addr %pad size %u\n",
 		 vg->handle, &vg->addr, VOICE_MAP_SIZE);
 
-	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, vg_sh_open_spf, VG_SH_OPEN_SPF_LEN);
+	BUILD_BUG_ON(VG_SH_MIN_OPEN_LEN != 480);
+	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, vg_sh_min_open_spf,
+	       VG_SH_MIN_OPEN_LEN);
 	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_GRAPH_OPEN,
 				   vg->addr + VOICE_GRAPH_OFF,
-				   vg->handle, VG_SH_OPEN_SPF_LEN);
-	dev_info(dev, "voice: SH GRAPH_OPEN %u B status %d\n",
-		 VG_SH_OPEN_SPF_LEN, ret);
+				   vg->handle, VG_SH_MIN_OPEN_LEN);
+	dev_info(dev, "voice: SH 3-module GRAPH_OPEN %u B status %d\n",
+		 VG_SH_MIN_OPEN_LEN, ret);
 	if (ret)
 		goto err;
 	vg->open = true;
@@ -865,16 +870,16 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 {
 	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
 	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
-	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
 	int ret;
 
-	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_open_cfg_spf,
-	       VG_SH_OPEN_CFG_SPF_LEN);
+	BUILD_BUG_ON(VG_SH_MIN_CFG_LEN != 344);
+	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_min_cfg_spf,
+	       VG_SH_MIN_CFG_LEN);
 	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
 				   vg->addr + VOICE_SH_CFG_OFF,
-				   vg->handle, VG_SH_OPEN_CFG_SPF_LEN);
+				   vg->handle, VG_SH_MIN_CFG_LEN);
 	dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
-		 VG_SH_OPEN_CFG_SPF_LEN, ret);
+		 VG_SH_MIN_CFG_LEN, ret);
 	if (ret)
 		goto err;
 
@@ -890,13 +895,6 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 				     sizeof(i2s_cfg));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_inband_cfg(dev, vg, "SH mfc out",
-				     MODULE_IID_SH_4102,
-				     PARAM_ID_MFC_OUT_MEDIA_FMT, mfc_out,
-				     sizeof(mfc_out));
-	if (ret)
-		goto err;
-
 	ret = q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_START,
 			       voice_sh_sg, ARRAY_SIZE(voice_sh_sg));
 	dev_info(dev, "voice: SH GRAPH_START status %d\n", ret);
