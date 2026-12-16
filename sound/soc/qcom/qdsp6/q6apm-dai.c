@@ -90,7 +90,7 @@
 #define MODULE_IID_CODEC_DMA_SOURCE	0x43af
 #define MODULE_IID_RX_1132	0x42f8
 #define MODULE_IID_TX_1132	0x42f4
-#define PARAM_ID_MODULE_ENABLE	0x1000109a
+#define PARAM_ID_MODULE_ENABLE_1132	0x1000109a
 #define MODULE_IID_MFC_0	0x465b
 #define MODULE_IID_MFC_1	0x41dd
 #define MODULE_IID_I2S_SINK	0x4023
@@ -1571,13 +1571,13 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	 */
 	ret = q6apm_voice_inband_cfg(dev, rx, "RX 0x42f8 enable",
 				     MODULE_IID_RX_1132,
-				     PARAM_ID_MODULE_ENABLE,
+				     PARAM_ID_MODULE_ENABLE_1132,
 				     module_enable, sizeof(module_enable));
 	if (ret)
 		goto err;
 	ret = q6apm_voice_inband_cfg(dev, tx, "TX 0x42f4 enable",
 				     MODULE_IID_TX_1132,
-				     PARAM_ID_MODULE_ENABLE,
+				     PARAM_ID_MODULE_ENABLE_1132,
 				     module_enable, sizeof(module_enable));
 	if (ret)
 		goto err;
