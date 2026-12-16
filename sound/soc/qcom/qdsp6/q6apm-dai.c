@@ -825,14 +825,11 @@ static int q6apm_voice_map_port_start(struct device *dev, struct q6apm *apm,
 	return 0;
 }
 
-static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
-				    struct q6apm_dai_data *pdata,
-				    struct q6apm_voice *vg,
-				    struct q6apm_voice *map)
+static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
+				   struct q6apm_dai_data *pdata,
+				   struct q6apm_voice *vg,
+				   struct q6apm_voice *map)
 {
-	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
-	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
-	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
 	int ret;
 
 	ret = q6apm_voice_map_port_start(dev, apm, pdata, map);
@@ -870,6 +867,20 @@ static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
 	if (ret)
 		goto err;
 	vg->open = true;
+	return 0;
+
+err:
+	q6apm_voice_shared_teardown(dev, vg);
+	return ret;
+}
+
+static int q6apm_voice_shared_cfg_start(struct device *dev,
+					struct q6apm_voice *vg)
+{
+	const u32 i2s_mf[3] = { 48000, 0x00020018, 1 };
+	const u32 i2s_cfg[3] = { 0, 1, 0x00010002 };
+	const u32 mfc_out[3] = { 48000, 0x00020018, 0x00020001 };
+	int ret;
 
 	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_open_cfg_spf,
 	       VG_SH_OPEN_CFG_SPF_LEN);
@@ -904,6 +915,19 @@ static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
 err:
 	q6apm_voice_shared_teardown(dev, vg);
 	return ret;
+}
+
+static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
+				    struct q6apm_dai_data *pdata,
+				    struct q6apm_voice *vg,
+				    struct q6apm_voice *map)
+{
+	int ret;
+
+	ret = q6apm_voice_shared_open(dev, apm, pdata, vg, map);
+	if (ret)
+		return ret;
+	return q6apm_voice_shared_cfg_start(dev, vg);
 }
 
 static bool q6apm_voice_vcpm_big(bool capture, int i)
@@ -1173,22 +1197,29 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (!pdata || !apm)
 		return -EINVAL;
 
-	/* Stock opens and starts the shared 3-SG graph (b000016a,b000002d,
-	 * b000002e) first; its modules 0x4612/0x4614 are connection endpoints
-	 * of the RX and TX voice graphs (F0845/F0848).
+	/* Stock opens the shared 3-SG graph (b000016a,b000002d,b000002e)
+	 * first so its modules 0x4612/0x4614 exist as connection endpoints
+	 * of the RX and TX voice graphs (F0845/F0848), but F0862 tests
+	 * deferring its post-open SET_CFG, module params and GRAPH_START
+	 * until after the combined RX+TX graph is open and configured.
 	 */
-	ret = q6apm_voice_shared_start(dev, apm, pdata, &prtd->vg_sh,
-				       &prtd->vg_map);
+	ret = q6apm_voice_shared_open(dev, apm, pdata, &prtd->vg_sh,
+				      &prtd->vg_map);
 	if (ret)
 		goto err;
 
-	/* Stock single combined GRAPH_OPEN (RX 3,264 B + TX 3,704 B) via the
-	 * RX port, then each side's post-open SET_CFG; then register both
-	 * graphs' VCPM tables before any VSID configuration.
+	/* One combined 7-SG stock GRAPH_OPEN (RX 3,264 B + TX 3,704 B) via
+	 * the RX port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
 	if (ret)
 		goto err;
+
+	ret = q6apm_voice_shared_cfg_start(dev, &prtd->vg_sh);
+	if (ret)
+		goto err;
+
+	/* Register both graphs' VCPM tables before any VSID configuration. */
 	ret = q6apm_voice_register_vcpm(dev, rx, false);
 	if (ret)
 		goto err;
