@@ -661,7 +661,7 @@ static int q6apm_voice_post_open_cfg(struct device *dev,
 	return ret;
 }
 
-static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
+static int q6apm_voice_open_combined(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *rx,
 				   struct q6apm_voice *tx,
@@ -707,6 +707,14 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	rx->open = true;
 	tx->open = true;
+	return 0;
+}
+
+static int q6apm_voice_open_nonproxy(struct device *dev,
+				     struct q6apm_voice *rx,
+				     struct q6apm_voice *tx)
+{
+	int ret;
 
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
 	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
@@ -818,7 +826,7 @@ static int q6apm_voice_map_port_start(struct device *dev, struct q6apm *apm,
 	return 0;
 }
 
-static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
+static int q6apm_voice_shared_map(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *vg,
 				   struct q6apm_voice *map)
@@ -850,6 +858,17 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 		goto err;
 	dev_info(dev, "voice: SH shared map handle %#x addr %pad size %u\n",
 		 vg->handle, &vg->addr, VOICE_MAP_SIZE);
+	return 0;
+
+err:
+	q6apm_voice_shared_teardown(dev, vg);
+	return ret;
+}
+
+static int q6apm_voice_shared_open_graph(struct device *dev,
+					 struct q6apm_voice *vg)
+{
+	int ret;
 
 	BUILD_BUG_ON(VG_SH_MIN_OPEN_LEN != 480);
 	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, vg_sh_min_open_spf,
@@ -860,13 +879,9 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 	dev_info(dev, "voice: SH 3-module GRAPH_OPEN %u B status %d\n",
 		 VG_SH_MIN_OPEN_LEN, ret);
 	if (ret)
-		goto err;
+		return ret;
 	vg->open = true;
 	return 0;
-
-err:
-	q6apm_voice_shared_teardown(dev, vg);
-	return ret;
 }
 
 static int q6apm_voice_shared_cfg_start(struct device *dev,
@@ -909,19 +924,6 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 err:
 	q6apm_voice_shared_teardown(dev, vg);
 	return ret;
-}
-
-static int q6apm_voice_shared_start(struct device *dev, struct q6apm *apm,
-				    struct q6apm_dai_data *pdata,
-				    struct q6apm_voice *vg,
-				    struct q6apm_voice *map)
-{
-	int ret;
-
-	ret = q6apm_voice_shared_open(dev, apm, pdata, vg, map);
-	if (ret)
-		return ret;
-	return q6apm_voice_shared_cfg_start(dev, vg);
 }
 
 static bool q6apm_voice_vcpm_big(bool capture, int i)
@@ -1479,19 +1481,32 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 	if (!pdata || !apm)
 		return -EINVAL;
 
-	/* Stock opens the shared 3-SG graph (b000016a,b000002d,b000002e)
-	 * first so its modules 0x4612/0x4614 exist as connection endpoints
-	 * of the RX and TX voice graphs (F0845/F0848).
+	/* F0883: allocate the SH shared map/port but send the 3-module SH
+	 * GRAPH_OPEN only after the 16-module combined open, so the SH
+	 * graph's APM allocations are not live during the combined open.
+	 * The combined open references no SH module; SH 0x4614:29->0x4448:4
+	 * can reference the already-opened combined module.
 	 */
-	ret = q6apm_voice_shared_start(dev, apm, pdata, sh,
-				       &voice_shared.map);
+	ret = q6apm_voice_shared_map(dev, apm, pdata, sh,
+				     &voice_shared.map);
 	if (ret)
 		goto err;
 
 	/* One 4-proxy-SG combined GRAPH_OPEN (F0880 full 2,432 B, fallback
 	 * 2,144 B) via the RX port, then each side's post-open SET_CFG.
 	 */
-	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, sh);
+	ret = q6apm_voice_open_combined(dev, apm, pdata, rx, tx, sh);
+	if (ret)
+		goto err;
+
+	ret = q6apm_voice_shared_open_graph(dev, sh);
+	if (ret)
+		goto err;
+	ret = q6apm_voice_shared_cfg_start(dev, sh);
+	if (ret)
+		goto err;
+
+	ret = q6apm_voice_open_nonproxy(dev, rx, tx);
 	if (ret)
 		goto err;
 
