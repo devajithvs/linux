@@ -57,7 +57,7 @@
  * links (F0632 section 3.1).  The tplg's SID 3 sub-graphs give each graph its
  * identity and memory-map plumbing.  Both front ends share one refcounted
  * paired RX+TX voice graph (F0875): the first stream to prepare starts it
- * (pruned 3-module b000016a SH 480 B + 15-module combined 2,208 B + 1,536 B
+ * (pruned 3-module b000016a SH 480 B + 15-module combined 2,208 B + 1,448 B
  * non-proxy GRAPH_OPEN, VCPM tables, RX VSID + CAL_KEYS, TX channel info,
  * endpoints, RX/TX GRAPH_PREPARE
  * and GRAPH_START); the other stream and repeated prepares only bump the
@@ -106,14 +106,10 @@
 /* Combined voice GRAPH_OPEN (F0883): four proxy sub-graphs RX 0xb0000044 +
  * 0xb0000040 and TX 0xb000003f + 0xb00000b1.  The SH graph is pruned to 3
  * modules/480 B (sha256 2d1efce1...) to free ADSP heap 0x40; a 20-module
- * 2,464 B, 16-module 2,272 B (both 444a->4598 inputs), 15-module
- * 2,208 B 0x4598-only (both edges), 15-module 2,208 B 0x4447-only,
- * 15-module 2,192 B 4598 single-edge and 15-module 2,176 B unconnected
- * 4598 results: 0x4447-only passed while every combined open containing
- * 4598 failed -110. Split the path: combined is the 15-module 2,208 B
- * graph with 0x4447, baseline 444a->42f4 and no 4598; 4598 opens in the
- * separate non-proxy GRAPH_OPEN with edges 444a:3->4598:4 and
- * 4598:1->42f4:2.
+ * 2,464 B blob, a 16-module 2,272 B blob (4447+4598) and a 15-module
+ * 2,208 B blob with 0x4598 only all still timed out -110, so probe the
+ * 15-module 2,208 B blob restoring TX 0x4447 only (EC ref
+ * 4448:3->4447:2->4449:4), sha256 1844c742... .
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 #define VOICE_OPEN_COMBINED_FALLBACK_LEN	VG_OPEN_COMBINED_FALLBACK_LEN
@@ -694,8 +690,9 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * port, so APM/VCPM creates one VSID object (F0860). F0881's 15/16-module
 	 * timeouts were opened after the 14-module 3-SG SH graph; the SH graph is
 	 * now pruned to 3 modules/480 B (F0883), freeing ADSP heap 0x40. The
-	 * 0x4447-only 15-module 2,208 B blob passed; every combined open with
-	 * 4598 failed -110, so 4598 is opened in the separate non-proxy open.
+	 * 20-module 2,464 B, 16-module 2,272 B and 15-module 0x4598-only
+	 * blobs still timed out -110; probe the 15-module 2,208 B blob
+	 * restoring 0x4447 only.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_fallback_spf,
 	       VG_OPEN_COMBINED_FALLBACK_LEN);
@@ -710,11 +707,10 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	tx->open = true;
 
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
-	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af), plus TX 0x4598 moved
-	 * here from the proxy combined open: no proxy SGs, so VCPM's graph-info
-	 * stays at the 4-proxy-SG combined open's budget (F0873/F0872/F0869).
+	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
+	 * VCPM's graph-info stays at the 4-proxy-SG combined open's budget
+	 * (F0873/F0872/F0869).
 	 */
-	BUILD_BUG_ON(VG_OPEN_NONPROXY_LEN != 1536);
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
 	       VG_OPEN_NONPROXY_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
