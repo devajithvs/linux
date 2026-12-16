@@ -23,6 +23,7 @@
 #include "voice_tx_blob.h"
 #include "voice_tx_vcpm_blob.h"
 #include "voice_combined_blob.h"
+#include "voice_nonproxy_blob.h"
 
 #define DRV_NAME "q6apm-dai"
 #define POS_BUFFER_BYTES	4096
@@ -108,41 +109,21 @@ static const u32 voice_tx_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039,
 };
 
-static const u32 voice_rx_proxy_sg[] = {
-	0xb0000044,
+/* Proxy SGs opened by the 2,080 B combined GRAPH_OPEN (F0866) plus the
+ * non-proxy hardware-endpoint SGs opened by the separate non-proxy open
+ * (RX 0xb0000045, TX 0xb0000039, F0869).
+ */
+static const u32 voice_rx_paired_sg[] = {
+	0xb0000045, 0xb0000044,
 };
 
-static const u32 voice_tx_proxy_sg[] = {
-	0xb000003f,
+static const u32 voice_tx_paired_sg[] = {
+	0xb000003f, 0xb0000039,
 };
 
 static const u32 voice_sh_sg[] = {
 	0xb000016a, 0xb000002d, 0xb000002e,
 };
-
-/* Module instances present in the two kept proxy sub-graphs of the combined
- * 2,080 B GRAPH_OPEN (F0867): RX 0xb0000044 (7) + TX 0xb000003f (17).
- * Paired post-open SET_CFG, VCPM and endpoint configs are filtered to these
- * SGs/modules; records for the omitted SGs (0xb0000045/41/40, 0xb00000b1/39)
- * are skipped.
- */
-static const u32 voice_paired_iids[] = {
-	0x41aa, 0x41ab, 0x41ac, 0x41ad, 0x41ae, 0x41b0,
-	0x41d4, 0x41db, 0x41dc, 0x41dd,
-	0x4286, 0x4287, 0x4288, 0x4289, 0x42f8,
-	0x455e, 0x455f, 0x4560, 0x458b, 0x458c, 0x458d,
-	0x45bd, 0x45c0, 0x47b8,
-};
-
-static bool q6apm_voice_paired_iid(u32 iid)
-{
-	int k;
-
-	for (k = 0; k < ARRAY_SIZE(voice_paired_iids); k++)
-		if (voice_paired_iids[k] == iid)
-			return true;
-	return false;
-}
 
 static bool q6apm_voice_sg_in(const u32 *sgs, int nsg, u32 sg)
 {
@@ -681,63 +662,24 @@ static int q6apm_voice_setup_graph(struct device *dev, struct q6apm *apm,
 	return 0;
 }
 
-static size_t q6apm_voice_filter_cfg(const u8 *src, size_t len, u8 *dst,
-				     bool minimal)
-{
-	size_t p = 0, o = 0;
-
-	if (!minimal) {
-		memcpy(dst, src, len);
-		return len;
-	}
-	/* APM module param records: {miid, pid, param_size, err} + payload,
-	 * padded to 8 B. Keep only records for modules of the kept SGs.
-	 */
-	while (p + 16 <= len) {
-		u32 h[4];
-		size_t pad, rec;
-
-		memcpy(h, src + p, sizeof(h));
-		pad = (8 - h[2] % 8) % 8;
-		rec = 16 + h[2] + pad;
-		if (rec > len - p)
-			break;
-		if (q6apm_voice_paired_iid(h[0])) {
-			memcpy(dst + o, src + p, rec);
-			o += rec;
-		}
-		p += rec;
-	}
-	return o;
-}
-
 static int q6apm_voice_post_open_cfg(struct device *dev,
-				     struct q6apm_voice *vg, bool capture,
-				     bool minimal)
+				     struct q6apm_voice *vg, bool capture)
 {
 	const u8 *cfg_blob = capture ? vg_tx_open_cfg_spf : vg_open_cfg_spf;
 	size_t cfg_len = capture ? VG_TX_OPEN_CFG_LEN : VG_OPEN_CFG_LEN;
 	u32 cfg_off = capture ? VOICE_TX_SETCFG_OFF : VOICE_RX_CFG_OFF;
 	const char *side = capture ? "TX" : "RX";
-	size_t send_len;
 	int ret;
 
 	/* Stock sends a graph-module SET_CFG right after each GRAPH_OPEN,
-	 * before the VCPM REGISTER_CFG tables (F0845). In the paired 2-SG path
-	 * the stock RX 232 B / TX 208 B records all target omitted SGs
-	 * (b0000045 / b0000039), so the filtered payload is empty and skipped.
+	 * before the VCPM REGISTER_CFG tables (F0845). RX 232 B targets
+	 * b0000045, TX 208 B targets b0000039 (F0869).
 	 */
-	send_len = q6apm_voice_filter_cfg(cfg_blob, cfg_len,
-					  (u8 *)vg->buf + cfg_off, minimal);
-	if (!send_len) {
-		dev_info(dev, "voice: %s post-open SET_CFG skipped (filtered 0 of %zu B stock)\n",
-			 side, cfg_len);
-		return 0;
-	}
+	memcpy((u8 *)vg->buf + cfg_off, cfg_blob, cfg_len);
 	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-				   vg->addr + cfg_off, vg->handle, send_len);
-	dev_info(dev, "voice: %s post-open SET_CFG %zu B (stock %zu B) lsw %#x status %d\n",
-		 side, send_len, cfg_len, cfg_off, ret);
+				   vg->addr + cfg_off, vg->handle, cfg_len);
+	dev_info(dev, "voice: %s post-open SET_CFG %zu B lsw %#x status %d\n",
+		 side, cfg_len, cfg_off, ret);
 	return ret;
 }
 
@@ -764,7 +706,7 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 		goto err_port;
 	vg->open = true;
 
-	ret = q6apm_voice_post_open_cfg(dev, vg, capture, false);
+	ret = q6apm_voice_post_open_cfg(dev, vg, capture);
 	if (ret)
 		return ret;
 	return 0;
@@ -819,10 +761,24 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	rx->open = true;
 	tx->open = true;
 
-	ret = q6apm_voice_post_open_cfg(dev, rx, false, true);
+	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
+	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
+	 * VCPM's graph-info stays at the 2-proxy-SG budget (F0866/F0869).
+	 */
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
+	       VG_OPEN_NONPROXY_LEN);
+	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
+				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
+				   VG_OPEN_NONPROXY_LEN);
+	dev_info(dev, "voice: RX TX non-proxy GRAPH_OPEN %u B status %d\n",
+		 VG_OPEN_NONPROXY_LEN, ret);
 	if (ret)
 		return ret;
-	return q6apm_voice_post_open_cfg(dev, tx, true, true);
+
+	ret = q6apm_voice_post_open_cfg(dev, rx, false);
+	if (ret)
+		return ret;
+	return q6apm_voice_post_open_cfg(dev, tx, true);
 }
 
 static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
@@ -1147,7 +1103,7 @@ static void q6apm_voice_teardown(struct device *dev, int graph_id,
 
 static int q6apm_voice_endpoint_cfg(struct device *dev,
 				    struct q6apm_voice *vg, size_t cfg_off,
-				    bool capture, bool minimal)
+				    bool capture)
 {
 	const u32 fs_factor[1] = { 1 };
 	int ret;
@@ -1156,11 +1112,6 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 		const u32 cdma_cfg[3] = { 1, 4, 0x6 };
 		const u32 tx_ep_mf[3] = { 48000, (2 << 16) | 16, 1 };
 
-		/* 0x43af belongs to omitted TX SG 0xb0000039 (F0867). */
-		if (minimal && !q6apm_voice_paired_iid(MODULE_IID_CODEC_DMA_SOURCE)) {
-			dev_info(dev, "voice: TX endpoint SET_CFG skipped (0x43af not in kept SGs)\n");
-			return 0;
-		}
 		ret = q6apm_voice_ep_param(dev, vg, cfg_off,
 					   MODULE_IID_CODEC_DMA_SOURCE,
 					   PARAM_ID_CODEC_DMA_INTF_CFG,
@@ -1184,30 +1135,8 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 		u32 *w = (u32 *)((u8 *)vg->buf + cfg_off);
 
 		/* Stock's four-SGID RX graph configures modules 0x465b and
-		 * 0x41dd (0x08001024) in one 64 B SET_CFG (F0845). 0x465b is
-		 * in omitted SG 0xb0000045; the paired 2-SG path keeps only
-		 * 0x41dd (32 B) (F0867).
+		 * 0x41dd (0x08001024) in one 64 B SET_CFG (F0845).
 		 */
-		if (minimal) {
-			if (!q6apm_voice_paired_iid(MODULE_IID_MFC_1)) {
-				dev_info(dev, "voice: RX endpoint SET_CFG skipped (0x41dd not in kept SGs)\n");
-				return 0;
-			}
-			w[0] = MODULE_IID_MFC_1;
-			w[1] = PARAM_ID_MFC_OUT_MEDIA_FMT;
-			w[2] = sizeof(mfc_out);
-			w[3] = 0;
-			memcpy(&w[4], mfc_out, sizeof(mfc_out));
-			w[7] = 0;
-			ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-						   vg->addr + cfg_off,
-						   vg->handle, 8 * sizeof(u32));
-			dev_info(dev, "voice: RX endpoint SET_CFG 32 B (0x41dd; 0x465b skipped) status %d\n",
-				 ret);
-			if (ret)
-				return ret;
-			return 0;
-		}
 		w[0] = MODULE_IID_MFC_0;
 		w[1] = PARAM_ID_MFC_OUT_MEDIA_FMT;
 		w[2] = sizeof(mfc_out);
@@ -1291,7 +1220,7 @@ static int q6apm_voice_rx_start(struct snd_soc_component *component,
 					ARRAY_SIZE(voice_rx_sg));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_endpoint_cfg(dev, vg, VOICE_CFG_OFF, false, false);
+	ret = q6apm_voice_endpoint_cfg(dev, vg, VOICE_CFG_OFF, false);
 	if (ret)
 		goto err;
 	ret = q6apm_voice_cmd(dev, vg, APM_CMD_GRAPH_PREPARE,
@@ -1350,12 +1279,12 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	 * only the kept proxy SGs' tables (RX 14,736 B 0xb0000044, TX
 	 * 3,824 B 0xb000003f); tables for omitted SGs are skipped (F0867).
 	 */
-	ret = q6apm_voice_register_vcpm(dev, rx, false, voice_rx_proxy_sg,
-					ARRAY_SIZE(voice_rx_proxy_sg));
+	ret = q6apm_voice_register_vcpm(dev, rx, false, voice_rx_paired_sg,
+					ARRAY_SIZE(voice_rx_paired_sg));
 	if (ret)
 		goto err;
-	ret = q6apm_voice_register_vcpm(dev, tx, true, voice_tx_proxy_sg,
-					ARRAY_SIZE(voice_tx_proxy_sg));
+	ret = q6apm_voice_register_vcpm(dev, tx, true, voice_tx_paired_sg,
+					ARRAY_SIZE(voice_tx_paired_sg));
 	if (ret)
 		goto err;
 
@@ -1372,35 +1301,35 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	ret = q6apm_voice_endpoint_cfg(dev, rx, VOICE_CFG_OFF, false, true);
+	ret = q6apm_voice_endpoint_cfg(dev, rx, VOICE_CFG_OFF, false);
 	if (ret)
 		goto err;
-	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true, true);
+	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true);
 	if (ret)
 		goto err;
 
-	/* Prepare and start the opened proxy sub-graphs: RX 0xb0000044,
-	 * then TX 0xb000003f (F0867).
+	/* Prepare and start all opened paired sub-graphs: RX b0000045+b44,
+	 * then TX b000003f+b39.
 	 */
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_PREPARE,
-			      voice_rx_proxy_sg, ARRAY_SIZE(voice_rx_proxy_sg),
+			      voice_rx_paired_sg, ARRAY_SIZE(voice_rx_paired_sg),
 			      "RX GRAPH_PREPARE");
 	if (ret)
 		goto err;
 	ret = q6apm_voice_cmd(dev, rx, APM_CMD_GRAPH_START,
-			      voice_rx_proxy_sg, ARRAY_SIZE(voice_rx_proxy_sg),
+			      voice_rx_paired_sg, ARRAY_SIZE(voice_rx_paired_sg),
 			      "RX GRAPH_START");
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
 
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE,
-			      voice_tx_proxy_sg, ARRAY_SIZE(voice_tx_proxy_sg),
+			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_PREPARE");
 	if (ret)
 		goto err;
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
-			      voice_tx_proxy_sg, ARRAY_SIZE(voice_tx_proxy_sg),
+			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_START");
 	if (ret)
 		goto err;
@@ -1409,11 +1338,11 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 
 err:
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK, rx, false,
-				 voice_rx_proxy_sg,
-				 ARRAY_SIZE(voice_rx_proxy_sg));
+				 voice_rx_paired_sg,
+				 ARRAY_SIZE(voice_rx_paired_sg));
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
-				 voice_tx_proxy_sg,
-				 ARRAY_SIZE(voice_tx_proxy_sg));
+				 voice_tx_paired_sg,
+				 ARRAY_SIZE(voice_tx_paired_sg));
 	q6apm_voice_shared_teardown(dev, &prtd->vg_sh);
 	return ret;
 }
@@ -1439,12 +1368,12 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component, int graph_i
 	if (graph_id == VOICE_DAI_ID_CAPTURE) {
 		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
 					 &prtd->vg_rx, false,
-					 voice_rx_proxy_sg,
-					 ARRAY_SIZE(voice_rx_proxy_sg));
+					 voice_rx_paired_sg,
+					 ARRAY_SIZE(voice_rx_paired_sg));
 		q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE,
 					 &prtd->vg, true,
-					 voice_tx_proxy_sg,
-					 ARRAY_SIZE(voice_tx_proxy_sg));
+					 voice_tx_paired_sg,
+					 ARRAY_SIZE(voice_tx_paired_sg));
 	} else {
 		q6apm_voice_teardown(dev, VOICE_DAI_ID_PLAYBACK, &prtd->vg, false);
 	}
