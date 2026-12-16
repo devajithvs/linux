@@ -94,10 +94,11 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
-/* Pruned combined voice GRAPH_OPEN (F0872): four proxy sub-graphs RX
+/* Pruned combined voice GRAPH_OPEN (F0873): four proxy sub-graphs RX
  * 0xb0000044 + 0xb0000040 and TX 0xb000003f + 0xb00000b1, 13 essential
- * modules (logging/PP pruned), 24 records, 2,024 B, array sha256
- * 5d0525f1cca32c2ef99aaed53a1b6b6e156d08b0cfa75bcab64898a4272c3733.
+ * modules (logging/PP pruned), direct MODULE_CONN splices 0x421f->0x42f8,
+ * 0x45c0->0x41d4 and 0x444a->0x41ae, 25 records, 2,096 B, array sha256
+ * cff2b999d71bf2b73f968a30ebc1332acef8d167441cdf674cf49ba1e7917eeb.
  */
 #define VOICE_OPEN_COMBINED_LEN	VG_OPEN_COMBINED_LEN
 
@@ -730,7 +731,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 {
 	int ret;
 
-	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2024);
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 2096);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -747,10 +748,11 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	}
 
-	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,024 B, F0872: RX
+	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,096 B, F0873: RX
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1, 13 essential
-	 * modules) sent via the RX port, so APM/VCPM creates one VSID object
-	 * (F0860) within the 2-SG size/module heap budget (F0869/F0871).
+	 * modules plus direct RX/TX chain splices) sent via the RX port, so
+	 * APM/VCPM creates one VSID object (F0860) within the heap budget
+	 * (F0869/F0871/F0872).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_combined_spf,
 	       VG_OPEN_COMBINED_LEN);
@@ -767,7 +769,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
 	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
 	 * VCPM's graph-info stays at the 4-proxy-SG combined open's budget
-	 * (F0872/F0869).
+	 * (F0873/F0872/F0869).
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
 	       VG_OPEN_NONPROXY_LEN);
@@ -1272,7 +1274,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,024 B, F0872) via
+	/* One pruned 4-proxy-SG combined GRAPH_OPEN (2,096 B, F0873) via
 	 * the RX port, then each side's post-open SET_CFG.
 	 */
 	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
