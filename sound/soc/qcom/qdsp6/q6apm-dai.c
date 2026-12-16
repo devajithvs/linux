@@ -57,7 +57,7 @@
 #define VOICE_DAI_ID_PLAYBACK	20
 #define VOICE_DAI_ID_CAPTURE	21
 #define VOICE_MAP_SIZE		32768
-#define VOICE_GRAPH_OFF		0x1000
+#define VOICE_GRAPH_OFF		0x5000
 #define VOICE_RX_CFG_OFF	0x2000
 #define VOICE_TX_SETCFG_OFF	0x2c00
 #define VOICE_VCPM_MAP_OFF	8
@@ -91,6 +91,10 @@
 #define VOICE_TX_GPR_PORT	0x2012
 #define VOICE_SH_GPR_PORT	0x2011
 #define VOICE_MAP_PROPERTY_FLAG	0	/* physical address map */
+/* Stock combined voice GRAPH_OPEN: vg_open_spf || vg_tx_open_spf, 6,968 B,
+ * array sha256 afc147315b0bbb1dd9683291a9de3d5664ca79de011814224c54b8406d9d4ed2.
+ */
+#define VOICE_OPEN_COMBINED_LEN	(VG_OPEN_LEN + VG_TX_OPEN_LEN)
 
 static const u32 voice_rx_sg[] = {
 	0xb0000045, 0xb0000044, 0xb0000041, 0xb0000040,
@@ -593,16 +597,11 @@ static int q6apm_voice_ep_param(struct device *dev, struct q6apm_voice *vg,
 				    vg->addr + cfg_off, vg->handle, total);
 }
 
-static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
-				  struct q6apm_dai_data *pdata,
-				  struct q6apm_voice *vg, int graph_id,
-				  bool capture, struct q6apm_voice *sh)
+static int q6apm_voice_setup_graph(struct device *dev, struct q6apm *apm,
+				   struct q6apm_dai_data *pdata,
+				   struct q6apm_voice *vg, int graph_id,
+				   bool capture, struct q6apm_voice *sh)
 {
-	const u8 *open_blob = capture ? vg_tx_open_spf : vg_open_spf;
-	size_t open_len = capture ? VG_TX_OPEN_LEN : VG_OPEN_LEN;
-	const u8 *cfg_blob = capture ? vg_tx_open_cfg_spf : vg_open_cfg_spf;
-	size_t cfg_len = capture ? VG_TX_OPEN_CFG_LEN : VG_OPEN_CFG_LEN;
-	u32 cfg_off = capture ? VOICE_TX_SETCFG_OFF : VOICE_RX_CFG_OFF;
 	const char *side = capture ? "TX" : "RX";
 	int ret;
 
@@ -630,6 +629,42 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 	dev_info(dev, "voice: %s GPR src port %#x\n", side, vg->port->id);
 	dev_info(dev, "voice: %s shared map graph %d handle %#x off %#x\n",
 		 side, graph_id, vg->handle, VOICE_GRAPH_OFF);
+	return 0;
+}
+
+static int q6apm_voice_post_open_cfg(struct device *dev,
+				     struct q6apm_voice *vg, bool capture)
+{
+	const u8 *cfg_blob = capture ? vg_tx_open_cfg_spf : vg_open_cfg_spf;
+	size_t cfg_len = capture ? VG_TX_OPEN_CFG_LEN : VG_OPEN_CFG_LEN;
+	u32 cfg_off = capture ? VOICE_TX_SETCFG_OFF : VOICE_RX_CFG_OFF;
+	const char *side = capture ? "TX" : "RX";
+	int ret;
+
+	/* Stock sends a graph-module SET_CFG right after each GRAPH_OPEN,
+	 * before the VCPM REGISTER_CFG tables (F0845).
+	 */
+	memcpy((u8 *)vg->buf + cfg_off, cfg_blob, cfg_len);
+	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+				   vg->addr + cfg_off, vg->handle, cfg_len);
+	dev_info(dev, "voice: %s post-open SET_CFG %zu B lsw %#x status %d\n",
+		 side, cfg_len, cfg_off, ret);
+	return ret;
+}
+
+static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
+				  struct q6apm_dai_data *pdata,
+				  struct q6apm_voice *vg, int graph_id,
+				  bool capture, struct q6apm_voice *sh)
+{
+	const u8 *open_blob = capture ? vg_tx_open_spf : vg_open_spf;
+	size_t open_len = capture ? VG_TX_OPEN_LEN : VG_OPEN_LEN;
+	const char *side = capture ? "TX" : "RX";
+	int ret;
+
+	ret = q6apm_voice_setup_graph(dev, apm, pdata, vg, graph_id, capture, sh);
+	if (ret)
+		return ret;
 
 	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, open_blob, open_len);
 	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_GRAPH_OPEN,
@@ -640,14 +675,7 @@ static int q6apm_voice_open_graph(struct device *dev, struct q6apm *apm,
 		goto err_port;
 	vg->open = true;
 
-	/* Stock sends a graph-module SET_CFG right after each GRAPH_OPEN,
-	 * before the VCPM REGISTER_CFG tables (F0845).
-	 */
-	memcpy((u8 *)vg->buf + cfg_off, cfg_blob, cfg_len);
-	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-				   vg->addr + cfg_off, vg->handle, cfg_len);
-	dev_info(dev, "voice: %s post-open SET_CFG %zu B lsw %#x status %d\n",
-		 side, cfg_len, cfg_off, ret);
+	ret = q6apm_voice_post_open_cfg(dev, vg, capture);
 	if (ret)
 		return ret;
 	return 0;
@@ -658,7 +686,55 @@ err_port:
 	vg->buf = NULL;
 	vg->addr = 0;
 	vg->handle = 0;
+	vg->map = NULL;
 	return ret;
+}
+
+static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
+				   struct q6apm_dai_data *pdata,
+				   struct q6apm_voice *rx,
+				   struct q6apm_voice *tx,
+				   struct q6apm_voice *sh)
+{
+	int ret;
+
+	BUILD_BUG_ON(VOICE_OPEN_COMBINED_LEN != 6968);
+	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
+				      VOICE_DAI_ID_PLAYBACK, false, sh);
+	if (ret)
+		return ret;
+	ret = q6apm_voice_setup_graph(dev, apm, pdata, tx,
+				      VOICE_DAI_ID_CAPTURE, true, sh);
+	if (ret) {
+		gpr_free_port(rx->port);
+		rx->port = NULL;
+		rx->buf = NULL;
+		rx->addr = 0;
+		rx->handle = 0;
+		rx->map = NULL;
+		return ret;
+	}
+
+	/* One combined 7-SG stock GRAPH_OPEN (RX 3,264 B + TX 3,704 B) sent
+	 * via the RX port, so APM/VCPM creates one VSID object (F0860).
+	 */
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_spf, VG_OPEN_LEN);
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF + VG_OPEN_LEN,
+	       vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
+				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
+				   VOICE_OPEN_COMBINED_LEN);
+	dev_info(dev, "voice: RX TX combined GRAPH_OPEN %u B status %d\n",
+		 VOICE_OPEN_COMBINED_LEN, ret);
+	if (ret)
+		return ret;
+	rx->open = true;
+	tx->open = true;
+
+	ret = q6apm_voice_post_open_cfg(dev, rx, false);
+	if (ret)
+		return ret;
+	return q6apm_voice_post_open_cfg(dev, tx, true);
 }
 
 static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
@@ -1106,16 +1182,11 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
-	/* Stock paired order: open RX graph 20, then TX graph 21 (each with
-	 * its post-open SET_CFG), then register both graphs' VCPM tables
-	 * before any VSID configuration.
+	/* Stock single combined GRAPH_OPEN (RX 3,264 B + TX 3,704 B) via the
+	 * RX port, then each side's post-open SET_CFG; then register both
+	 * graphs' VCPM tables before any VSID configuration.
 	 */
-	ret = q6apm_voice_open_graph(dev, apm, pdata, rx,
-				     VOICE_DAI_ID_PLAYBACK, false, &prtd->vg_sh);
-	if (ret)
-		goto err;
-	ret = q6apm_voice_open_graph(dev, apm, pdata, tx,
-				     VOICE_DAI_ID_CAPTURE, true, &prtd->vg_sh);
+	ret = q6apm_voice_open_paired(dev, apm, pdata, rx, tx, &prtd->vg_sh);
 	if (ret)
 		goto err;
 	ret = q6apm_voice_register_vcpm(dev, rx, false);
