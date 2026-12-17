@@ -490,10 +490,10 @@ static void q6apm_hpcm_rd_send(int slot)
 	dma_addr_t addr = voice_shared.hpcm_map.addr + VOICE_HPCM_RD_OFF +
 			  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
-	if (!voice_shared.tx.port)
+	if (!voice_shared.sh.port)
 		return;
 	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
-				   slot, voice_shared.tx.port->id, MODULE_IID_I2S_SINK);
+				   slot, voice_shared.sh.port->id, MODULE_IID_I2S_SINK);
 	if (IS_ERR(pkt))
 		return;
 	cmd = (void *)pkt + GPR_HDR_SIZE;
@@ -505,7 +505,7 @@ static void q6apm_hpcm_rd_send(int slot)
 		dev_info(voice_shared.hpcm_map.dev,
 			 "voice: HPCM RD send 0x0400100B slot %d addr %pad size %u\n",
 			 slot, &addr, VOICE_HPCM_RD_PERIOD_BYTES);
-	gpr_send_port_pkt(voice_shared.tx.port, pkt);
+	gpr_send_port_pkt(voice_shared.sh.port, pkt);
 }
 
 static void q6apm_hpcm_wr_slot(struct q6apm_dai_rtd *prtd, int slot, bool elapsed)
@@ -658,6 +658,8 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		result = data->payload;
 		vg->result.opcode = result->opcode;
 		vg->result.status = result->status;
+		dev_info(vg->apm->dev, "voice: basic result opcode 0x%08x status %u\n",
+			 result->opcode, result->status);
 		if (result->opcode == APM_CMD_SHARED_MEM_UNMAP_REGIONS &&
 		    !result->status) {
 			if (vg->map_out)
