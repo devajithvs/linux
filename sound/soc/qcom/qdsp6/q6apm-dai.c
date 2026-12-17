@@ -1367,13 +1367,13 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	fmt->pcm.num_channels = 2;
 	fmt->map[0] = 1;	/* PCM_CHANNEL_L */
 	fmt->map[1] = 2;	/* PCM_CHANNEL_R */
-	ret = gpr_send_port_pkt(vg->port, pkt);
+	/* voice-hpcm 4 (F0914): wait for this command's own ack, so it cannot share the
+	 * result slot with a TX GRAPH_START ack that arrives in the same window.
+	 */
+	ret = q6apm_voice_send_sync(vg, pkt, 0);
 	dev_info(dev, "voice: HPCM WR media format 48k S32 2ch to %#x status %d\n",
 		 MODULE_IID_CODEC_DMA_SOURCE, ret);
-	/* gpr_send_port_pkt returns the packet size on success (1i: the 54/56
-	 * "errors" were 54/56-byte sends); only a negative value is a failure.
-	 */
-	return ret < 0 ? ret : 0;
+	return ret;
 }
 
 static int q6apm_voice_hpcm_map(struct device *dev, struct q6apm_dai_data *pdata)
