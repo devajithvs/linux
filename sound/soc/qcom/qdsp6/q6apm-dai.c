@@ -456,6 +456,7 @@ static void q6apm_hpcm_advance(struct q6apm_dai_rtd *prtd)
 
 /* 1m debug: counts and first sends/DONE events of the HPCM data path */
 static atomic_t hpcm_cnt[4];	/* 0 WR send, 1 RD send, 2 WR DONE, 3 RD DONE */
+static atomic_t hpcm_stop_dump = ATOMIC_INIT(0);
 #define HPCM_LOG_FIRST 8
 
 static void q6apm_hpcm_wr_send(int slot)
@@ -480,6 +481,11 @@ static void q6apm_hpcm_wr_send(int slot)
 		dev_info(voice_shared.hpcm_map.dev,
 			 "voice: HPCM WR send 0x0400100A slot %d addr %pad size %u\n",
 			 slot, &addr, VOICE_HPCM_WR_PERIOD_BYTES);
+	if (atomic_read(&hpcm_cnt[0]) == 1)
+		dev_info(voice_shared.hpcm_map.dev,
+			 "voice: first WR cmd: mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
+			 cmd->mem_map_handle, cmd->buf_addr_msw, cmd->buf_addr_lsw,
+			 cmd->buf_size, sizeof(*cmd));
 	gpr_send_port_pkt(voice_shared.rx.port, pkt);
 }
 
@@ -505,6 +511,11 @@ static void q6apm_hpcm_rd_send(int slot)
 		dev_info(voice_shared.hpcm_map.dev,
 			 "voice: HPCM RD send 0x0400100B slot %d addr %pad size %u\n",
 			 slot, &addr, VOICE_HPCM_RD_PERIOD_BYTES);
+	if (atomic_read(&hpcm_cnt[1]) == 1)
+		dev_info(voice_shared.hpcm_map.dev,
+			 "voice: first RD cmd: mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
+			 cmd->mem_map_handle, cmd->buf_addr_msw, cmd->buf_addr_lsw,
+			 cmd->buf_size, sizeof(*cmd));
 	gpr_send_port_pkt(voice_shared.sh.port, pkt);
 }
 
@@ -660,14 +671,16 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		 * overwrite the slot a TX GRAPH_START waiter is watching.
 		 */
 		if (result->opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT) {
-			dev_info(vg->apm->dev, "voice: WR format ack status %u (not in result slot)\n",
-				 result->status);
+			dev_info(vg->apm->dev,
+				 "voice: WR format ack status %u token 0x%08x src 0x%x dst 0x%x (not in result slot)\n",
+				 result->status, hdr->token, hdr->src_port, hdr->dst_port);
 			break;
 		}
 		vg->result.opcode = result->opcode;
 		vg->result.status = result->status;
-		dev_info(vg->apm->dev, "voice: basic result opcode 0x%08x status %u\n",
-			 result->opcode, result->status);
+		dev_info(vg->apm->dev,
+			 "voice: basic result opcode 0x%08x status %u token 0x%08x src 0x%x dst 0x%x\n",
+			 result->opcode, result->status, hdr->token, hdr->src_port, hdr->dst_port);
 		if (result->opcode == APM_CMD_SHARED_MEM_UNMAP_REGIONS &&
 		    !result->status) {
 			if (vg->map_out)
@@ -2312,6 +2325,15 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 		case SNDRV_PCM_TRIGGER_STOP:
 		case SNDRV_PCM_TRIGGER_SUSPEND:
 		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			/* voice-hpcm 7 (F0918): ALSA state at each STOP, and the caller once. */
+			dev_info(component->dev,
+				 "voice: HPCM STOP state %d hw_ptr %lu appl_ptr %lu avail %ld period %lu buffer %lu\n",
+				 runtime->status->state, (unsigned long)runtime->status->hw_ptr,
+				 (unsigned long)runtime->control->appl_ptr,
+				 (long)snd_pcm_playback_avail(runtime), runtime->period_size,
+				 runtime->buffer_size);
+			if (atomic_inc_return(&hpcm_stop_dump) == 1)
+				dump_stack();
 			spin_lock_irq(&voice_shared.hpcm_lock);
 			voice_shared.hpcm_running = false;
 			spin_unlock_irq(&voice_shared.hpcm_lock);
