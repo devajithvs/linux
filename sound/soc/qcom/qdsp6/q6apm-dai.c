@@ -817,7 +817,8 @@ static int q6apm_voice_get_cfg(struct device *dev, struct q6apm_voice *vg,
 	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
 	p->module_instance_id = iid;
 	p->param_id = pid;
-	p->param_size = VOICE_DIAG_CFG_MAX;
+	/* voice-hpcm 39 (F0956): param_size is the exact parameter size, not the buffer maximum */
+	p->param_size = (pid == PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT) ? 12 : 16;
 	p->error_code = 0;
 	voice_diag_len = 0;
 	ret = q6apm_voice_send_sync(vg, pkt, APM_CMD_RSP_GET_CFG);
