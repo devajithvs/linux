@@ -230,6 +230,8 @@ static struct {
 	int hpcm;
 	bool hpcm_on;
 	bool incall_open;
+	bool incall_music_started;
+	bool incall_record_started;
 	bool hpcm_running;
 	struct q6apm_voice hpcm_map;
 	struct q6apm_dai_rtd *hpcm_play;
@@ -1907,7 +1909,7 @@ static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
 	int ret;
 
 	BUILD_BUG_ON(VG_INCALL_MUSIC_OPEN_LEN != 840);
-	BUILD_BUG_ON(VG_INCALL_RECORD_OPEN_LEN != 1096);
+	BUILD_BUG_ON(VG_INCALL_RECORD_OPEN_LEN != 1064);
 	memcpy((u8 *)tx->buf + VOICE_GRAPH_OFF, vg_incall_music_open_spf,
 	       VG_INCALL_MUSIC_OPEN_LEN);
 	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
@@ -1953,26 +1955,44 @@ static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
 			      "INCALL_RECORD GRAPH_START");
 	if (ret)
 		return ret;
-	return q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
-			       voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg),
-			       "INCALL_MUSIC GRAPH_START");
+	voice_shared.incall_record_started = true;
+	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
+			      voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg),
+			      "INCALL_MUSIC GRAPH_START");
+	if (ret)
+		return ret;
+	voice_shared.incall_music_started = true;
+	return 0;
 }
 
+/* voice-hpcm 16 (F0931): STOP only a graph whose START returned 0 (F0930 run: INCALL_MUSIC STOP
+ * on a prepared, never-started graph returned -22 and its CLOSE then returned -22, leaving the
+ * graph open for the next open, status 24). CLOSE results are logged, not ignored.
+ */
 static void q6apm_voice_incall_teardown(struct device *dev,
 					struct q6apm_voice *tx,
 					struct q6apm_voice *sh)
 {
+	int ret;
+
 	if (!voice_shared.incall_open)
 		return;
-	q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_STOP,
-			 voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
+	if (voice_shared.incall_music_started)
+		q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_STOP,
+				 voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
 	q6apm_voice_mgmt(dev, sh, APM_CMD_GRAPH_STOP,
 			 voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg));
-	q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_CLOSE,
-			 voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
-	q6apm_voice_mgmt(dev, sh, APM_CMD_GRAPH_CLOSE,
-			 voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg));
+	ret = q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_CLOSE,
+			       voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
+	if (ret)
+		dev_warn(dev, "voice: INCALL_MUSIC CLOSE status %d\n", ret);
+	ret = q6apm_voice_mgmt(dev, sh, APM_CMD_GRAPH_CLOSE,
+			       voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg));
+	if (ret)
+		dev_warn(dev, "voice: INCALL_RECORD CLOSE status %d\n", ret);
 	voice_shared.incall_open = false;
+	voice_shared.incall_music_started = false;
+	voice_shared.incall_record_started = false;
 }
 
 static int q6apm_voice_paired_start(struct snd_soc_component *component,
