@@ -1476,6 +1476,8 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 		return -EINVAL;
 	}
 	prtd->hpcm_pos = 0;
+	/* voice-hpcm 11 (F0922): prime half the ring, so the first burst of DONEs cannot advance hw_ptr by a full buffer. */
+	periods /= 2;
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		voice_shared.hpcm_play = prtd;
 		for (s = 0; s < periods; s++)
@@ -2359,6 +2361,8 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 				dump_stack();
 			spin_lock_irq(&voice_shared.hpcm_lock);
 			voice_shared.hpcm_running = false;
+			voice_shared.hpcm_wr_done = 0;
+			voice_shared.hpcm_rd_done = 0;
 			spin_unlock_irq(&voice_shared.hpcm_lock);
 			return 0;
 		default:
