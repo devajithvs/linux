@@ -175,8 +175,8 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_GRAPH_ID	23
 #define VOICE_HPCM_PERIODS	8
 #define VOICE_HPCM_WR_PERIODS	4
-/* voice-hpcm 41 (F0958): the Silent WR is native 16 kHz S16_LE mono, 10 ms = 160 frames = 320 B */
-#define VOICE_HPCM_WR_PERIOD_BYTES	320
+/* voice-hpcm 42 (F0959): the Silent WR is 48 kHz S16_LE stereo, 10 ms = 480 frames = 1920 B */
+#define VOICE_HPCM_WR_PERIOD_BYTES	1920
 #define VOICE_HPCM_RD_PERIOD_BYTES	1920
 #define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
@@ -1402,7 +1402,7 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	struct hpcm_wr_fmt {
 		struct media_format hdr;
 		struct payload_media_fmt_pcm pcm;
-		u8 map[4];	/* channel map padded to 4 B, as APM_PCM_OUT_FMT_CFG_PSIZE does */
+		u8 map[2];	/* stereo channel map, 2 B (F0957 form) */
 	} __packed;
 	struct hpcm_wr_fmt *fmt;
 	struct gpr_pkt *pkt __free(kfree);
@@ -1417,19 +1417,20 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	fmt->hdr.data_format = DATA_FORMAT_FIXED_POINT;
 	fmt->hdr.fmt_id = MEDIA_FMT_ID_PCM;
 	fmt->hdr.payload_size = sizeof(fmt->pcm) + sizeof(fmt->map);
-	fmt->pcm.sample_rate = 16000;
+	fmt->pcm.sample_rate = 48000;
 	fmt->pcm.bit_width = 16;
 	fmt->pcm.alignment = PCM_LSB_ALIGNED;
 	fmt->pcm.bits_per_sample = 16;
 	fmt->pcm.q_factor = 15;
 	fmt->pcm.endianness = PCM_LITTLE_ENDIAN;
-	fmt->pcm.num_channels = 1;
-	fmt->map[0] = PCM_CHANNEL_FL;	/* 1, the stock mono default (audioreach_set_default_channel_mapping) */
+	fmt->pcm.num_channels = 2;
+	fmt->map[0] = PCM_CHANNEL_FL;	/* 1 */
+	fmt->map[1] = PCM_CHANNEL_FR;	/* 2 */
 	/* voice-hpcm 6 (F0916): sent without a wait; its ack does not use the result slot
 	 * (q6apm_voice_callback() skips it), so no command's waiter can be satisfied by it.
 	 */
 	ret = gpr_send_port_pkt(vg->port, pkt);
-	dev_info(dev, "voice: HPCM WR media format 16k S16 1ch to %#x status %d\n",
+	dev_info(dev, "voice: HPCM WR media format 48k S16 2ch to %#x status %d\n",
 		 VOICE_INCALL_WR_IID, ret);
 	/* gpr_send_port_pkt returns the packet size on success; only a negative value is a failure. */
 	return ret < 0 ? ret : 0;
@@ -2543,14 +2544,14 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		runtime->hw.period_bytes_max = pb;
 		runtime->hw.periods_min = pn;
 		runtime->hw.periods_max = pn;
-		/* voice-hpcm 41 (F0958): Silent playback is native 16 kHz S16_LE mono only */
+		/* voice-hpcm 42 (F0959): Silent playback is 48 kHz S16_LE stereo only */
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
-			runtime->hw.rates = SNDRV_PCM_RATE_16000;
-			runtime->hw.rate_min = 16000;
-			runtime->hw.rate_max = 16000;
-			runtime->hw.channels_min = 1;
-			runtime->hw.channels_max = 1;
+			runtime->hw.rates = SNDRV_PCM_RATE_48000;
+			runtime->hw.rate_min = 48000;
+			runtime->hw.rate_max = 48000;
+			runtime->hw.channels_min = 2;
+			runtime->hw.channels_max = 2;
 		}
 	}
 
@@ -2570,10 +2571,8 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		}
 	}
 
-	/* setup 10ms latency to accommodate DSP restrictions: 480 frames at 48 kHz, 160 frames at the
-	 * Silent 16 kHz playback (voice-hpcm 41, F0958)
-	 */
-	step = (silent && substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ? 160 : 480;
+	/* setup 10ms latency to accommodate DSP restrictions: 480 frames at 48 kHz */
+	step = 480;
 	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
