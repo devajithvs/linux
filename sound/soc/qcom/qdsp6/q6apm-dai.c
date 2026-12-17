@@ -32,7 +32,6 @@
 #include "voice_hpcm_combined_blob.h"
 #include "voice_hpcm_nonproxy_blob.h"
 #include "voice_incall_music_blob.h"
-#include "voice_incall_record_blob.h"
 #include "voice_hpcm_sh_blob.h"
 #include <linux/workqueue.h>
 
@@ -141,7 +140,6 @@ static const u32 voice_sh_sg[] = {
 };
 
 static const u32 voice_incall_music_sg[] = { 0xb00000d6 };
-static const u32 voice_incall_record_sg[] = { 0xb00000d0 };
 
 static bool q6apm_voice_sg_in(const u32 *sgs, int nsg, u32 sg)
 {
@@ -1897,22 +1895,15 @@ static void q6apm_voice_linux_stop(struct snd_soc_component *component)
 	dev_info(component->dev, "voice: Linux RX/TX codec path stopped\n");
 }
 
-/* voice-hpcm 14 (F0929): Silent opens the stock INCALL_MUSIC (0xb00000d6, WR 0x458e feeds
- * voice TX MFC 0x458b) and INCALL_RECORD (0xb00000d0, RD 0x455d) graphs after the TX START.
+/* voice-hpcm 18 (F0933): PLAYBACK only. INCALL_MUSIC (0xb00000d6, WR 0x458e feeds voice TX MFC 0x458b) is
+ * opened before TX PREPARE and prepared/started with TX, so the 0x4597:1 -> 0x458b:2 connection links at TX
+ * prepare. INCALL_RECORD (0xb00000d0) is not opened in Silent playback (F0932: its START returns DSP status 1).
  */
-/* voice-hpcm 17 (F0932): PLAYBACK (INCALL_MUSIC 0xb00000d6, WR 0x458e) and CAPTURE (INCALL_RECORD 0xb00000d0,
- * RD 0x455d) are decoupled. A record failure is logged and the call continues with playback only; a playback
- * failure is returned. Playback starts before the record START (F0932 probes the playback START alone).
- */
-static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
-				    struct q6apm_voice *sh)
+static int q6apm_voice_incall_music_open(struct device *dev, struct q6apm_voice *tx)
 {
-	const u32 rd_cfg[2] = { 480, 0 };
-	bool rec_ok;
 	int ret;
 
 	BUILD_BUG_ON(VG_INCALL_MUSIC_OPEN_LEN != 840);
-	BUILD_BUG_ON(VG_INCALL_RECORD_OPEN_LEN != 992);
 	memcpy((u8 *)tx->buf + VOICE_GRAPH_OFF, vg_incall_music_open_spf,
 	       VG_INCALL_MUSIC_OPEN_LEN);
 	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
@@ -1923,23 +1914,12 @@ static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
 	if (ret)
 		return ret;
 	voice_shared.incall_open = true;
+	return 0;
+}
 
-	memcpy((u8 *)sh->buf + VOICE_GRAPH_OFF, vg_incall_record_open_spf,
-	       VG_INCALL_RECORD_OPEN_LEN);
-	ret = q6apm_voice_oob_send(dev, sh, APM_CMD_GRAPH_OPEN,
-				   sh->addr + VOICE_GRAPH_OFF, sh->handle,
-				   VG_INCALL_RECORD_OPEN_LEN);
-	dev_info(dev, "voice: INCALL_RECORD 0xb00000d0 GRAPH_OPEN %u B status %d\n",
-		 VG_INCALL_RECORD_OPEN_LEN, ret);
-	rec_ok = !ret;
-
-	if (rec_ok) {
-		ret = q6apm_voice_inband_cfg(dev, sh, "INCALL RD cfg",
-					     VOICE_INCALL_RD_IID,
-					     PARAM_ID_RD_SH_MEM_CFG, rd_cfg,
-					     sizeof(rd_cfg));
-		rec_ok = !ret;
-	}
+static int q6apm_voice_incall_music_start(struct device *dev, struct q6apm_voice *tx)
+{
+	int ret;
 
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE,
 			      voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg),
@@ -1949,39 +1929,13 @@ static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
 	ret = q6apm_voice_hpcm_wr_fmt(dev, tx);
 	if (ret)
 		return ret;
-
-	if (rec_ok) {
-		ret = q6apm_voice_cmd(dev, sh, APM_CMD_GRAPH_PREPARE,
-				      voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg),
-				      "INCALL_RECORD GRAPH_PREPARE");
-		rec_ok = !ret;
-	}
-
-	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
-			      voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg),
-			      "INCALL_MUSIC GRAPH_START");
-	if (ret)
-		return ret;
-
-	if (rec_ok) {
-		ret = q6apm_voice_cmd(dev, sh, APM_CMD_GRAPH_START,
-				      voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg),
-				      "INCALL_RECORD GRAPH_START");
-		if (ret)
-			dev_warn(dev, "voice: INCALL_RECORD unavailable (%d); playback continues\n", ret);
-	} else {
-		dev_warn(dev, "voice: INCALL_RECORD not started; playback continues\n");
-	}
-	return 0;
+	return q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
+			       voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg),
+			       "INCALL_MUSIC GRAPH_START");
 }
 
-/* voice-hpcm 17 (F0932): both INCALL graphs get STOP and CLOSE on every teardown, whatever their START
- * results; each result is logged. F0930/F0931: a prepared, never-started music graph returned -22 on CLOSE,
- * so the next open returned status 24.
- */
-static void q6apm_voice_incall_teardown(struct device *dev,
-					struct q6apm_voice *tx,
-					struct q6apm_voice *sh)
+/* voice-hpcm 18 (F0933): the INCALL_MUSIC graph is stopped and closed with TX; each result is logged. */
+static void q6apm_voice_incall_teardown(struct device *dev, struct q6apm_voice *tx)
 {
 	int ret;
 
@@ -1991,18 +1945,10 @@ static void q6apm_voice_incall_teardown(struct device *dev,
 			       voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
 	if (ret)
 		dev_warn(dev, "voice: INCALL_MUSIC STOP status %d\n", ret);
-	ret = q6apm_voice_mgmt(dev, sh, APM_CMD_GRAPH_STOP,
-			       voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg));
-	if (ret)
-		dev_warn(dev, "voice: INCALL_RECORD STOP status %d\n", ret);
 	ret = q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_CLOSE,
 			       voice_incall_music_sg, ARRAY_SIZE(voice_incall_music_sg));
 	if (ret)
 		dev_warn(dev, "voice: INCALL_MUSIC CLOSE status %d\n", ret);
-	ret = q6apm_voice_mgmt(dev, sh, APM_CMD_GRAPH_CLOSE,
-			       voice_incall_record_sg, ARRAY_SIZE(voice_incall_record_sg));
-	if (ret)
-		dev_warn(dev, "voice: INCALL_RECORD CLOSE status %d\n", ret);
 	voice_shared.incall_open = false;
 }
 
@@ -2093,6 +2039,12 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
 
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_voice_incall_music_open(dev, tx);
+		if (ret)
+			goto err;
+	}
+
 	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true);
 	if (ret)
 		goto err;
@@ -2109,7 +2061,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
 	if (voice_shared.hpcm_on) {
-		ret = q6apm_voice_incall_start(dev, tx, sh);
+		ret = q6apm_voice_incall_music_start(dev, tx);
 		if (ret)
 			goto err;
 	}
@@ -2149,10 +2101,10 @@ err:
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK, rx, false,
 				 voice_rx_paired_sg,
 				 ARRAY_SIZE(voice_rx_paired_sg));
+	q6apm_voice_incall_teardown(dev, tx);
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
-	q6apm_voice_incall_teardown(dev, tx, sh);
 	/* the HPCM unmap is sent through the base map's port, which the
 	 * shared teardown frees: unmap first */
 	q6apm_voice_hpcm_unmap(dev);
@@ -2228,11 +2180,11 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 				 &voice_shared.rx, false,
 				 voice_rx_paired_sg,
 				 ARRAY_SIZE(voice_rx_paired_sg));
+	q6apm_voice_incall_teardown(dev, &voice_shared.tx);
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE,
 				 &voice_shared.tx, true,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
-	q6apm_voice_incall_teardown(dev, &voice_shared.tx, &voice_shared.sh);
 	/* unmap before the shared teardown frees the base map's port */
 	q6apm_voice_hpcm_unmap(dev);
 	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
