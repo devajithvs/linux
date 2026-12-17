@@ -656,6 +656,14 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		if (data->payload_size < sizeof(*result))
 			break;
 		result = data->payload;
+		/* voice-hpcm 6 (F0916): the HPCM WR format's ack is logged only; it must not
+		 * overwrite the slot a TX GRAPH_START waiter is watching.
+		 */
+		if (result->opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT) {
+			dev_info(vg->apm->dev, "voice: WR format ack status %u (not in result slot)\n",
+				 result->status);
+			break;
+		}
 		vg->result.opcode = result->opcode;
 		vg->result.status = result->status;
 		dev_info(vg->apm->dev, "voice: basic result opcode 0x%08x status %u\n",
@@ -1367,13 +1375,14 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	fmt->pcm.num_channels = 2;
 	fmt->map[0] = 1;	/* PCM_CHANNEL_L */
 	fmt->map[1] = 2;	/* PCM_CHANNEL_R */
-	/* voice-hpcm 4 (F0914): wait for this command's own ack, so it cannot share the
-	 * result slot with a TX GRAPH_START ack that arrives in the same window.
+	/* voice-hpcm 6 (F0916): sent without a wait; its ack does not use the result slot
+	 * (q6apm_voice_callback() skips it), so no command's waiter can be satisfied by it.
 	 */
-	ret = q6apm_voice_send_sync(vg, pkt, 0);
+	ret = gpr_send_port_pkt(vg->port, pkt);
 	dev_info(dev, "voice: HPCM WR media format 48k S32 2ch to %#x status %d\n",
 		 MODULE_IID_CODEC_DMA_SOURCE, ret);
-	return ret;
+	/* gpr_send_port_pkt returns the packet size on success; only a negative value is a failure. */
+	return ret < 0 ? ret : 0;
 }
 
 static int q6apm_voice_hpcm_map(struct device *dev, struct q6apm_dai_data *pdata)
