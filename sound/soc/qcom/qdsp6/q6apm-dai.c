@@ -1906,7 +1906,7 @@ static int q6apm_voice_incall_start(struct device *dev, struct q6apm_voice *tx,
 	const u32 rd_cfg[2] = { 480, 0 };
 	int ret;
 
-	BUILD_BUG_ON(VG_INCALL_MUSIC_OPEN_LEN != 856);
+	BUILD_BUG_ON(VG_INCALL_MUSIC_OPEN_LEN != 840);
 	BUILD_BUG_ON(VG_INCALL_RECORD_OPEN_LEN != 1096);
 	memcpy((u8 *)tx->buf + VOICE_GRAPH_OFF, vg_incall_music_open_spf,
 	       VG_INCALL_MUSIC_OPEN_LEN);
