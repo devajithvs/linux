@@ -81,7 +81,7 @@
 #define VOICE_TX_VCPM0_OFF	0x2c08
 #define VOICE_CFG_OFF		0x4000
 #define VOICE_TX_CFG_OFF	0x4400
-#define VOICE_MUSIC_CAL_OFF	0x6000	/* after the merged Silent combined open at VOICE_GRAPH_OFF (3,128 B, F0936) */
+#define VOICE_MUSIC_CAL_OFF	0x6200	/* after the merged Silent combined open at VOICE_GRAPH_OFF (4,448 B, voice-hpcm 26 / F0943) */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
