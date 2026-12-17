@@ -1310,8 +1310,9 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	struct gpr_pkt *pkt __free(kfree);
 	int ret;
 
-	pkt = audioreach_alloc_pkt(sizeof(*fmt), DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT, 0,
-				   vg->port->id, MODULE_IID_CODEC_DMA_SOURCE);
+	/* With the APM command header, as audioreach_compr_set_param does (1i). */
+	pkt = audioreach_alloc_cmd_pkt(sizeof(*fmt), DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT, 0,
+				       vg->port->id, MODULE_IID_CODEC_DMA_SOURCE);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 	fmt = (void *)pkt + GPR_HDR_SIZE;
@@ -1330,7 +1331,10 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	ret = gpr_send_port_pkt(vg->port, pkt);
 	dev_info(dev, "voice: HPCM WR media format 48k S32 2ch to %#x status %d\n",
 		 MODULE_IID_CODEC_DMA_SOURCE, ret);
-	return ret;
+	/* gpr_send_port_pkt returns the packet size on success (1i: the 54/56
+	 * "errors" were 54/56-byte sends); only a negative value is a failure.
+	 */
+	return ret < 0 ? ret : 0;
 }
 
 static int q6apm_voice_hpcm_map(struct device *dev, struct q6apm_dai_data *pdata)
