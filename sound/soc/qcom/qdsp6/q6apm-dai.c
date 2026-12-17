@@ -454,6 +454,10 @@ static void q6apm_hpcm_advance(struct q6apm_dai_rtd *prtd)
 	WRITE_ONCE(prtd->voice_hw_ptr, hw);
 }
 
+/* 1m debug: counts and first sends/DONE events of the HPCM data path */
+static atomic_t hpcm_cnt[4];	/* 0 WR send, 1 RD send, 2 WR DONE, 3 RD DONE */
+#define HPCM_LOG_FIRST 8
+
 static void q6apm_hpcm_wr_send(int slot)
 {
 	struct apm_data_cmd_wr_sh_mem_ep_data_buffer_v2 *cmd;
@@ -472,6 +476,10 @@ static void q6apm_hpcm_wr_send(int slot)
 	cmd->buf_addr_msw = upper_32_bits(addr);
 	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
 	cmd->buf_size = VOICE_HPCM_WR_PERIOD_BYTES;
+	if (atomic_inc_return(&hpcm_cnt[0]) <= HPCM_LOG_FIRST)
+		dev_info(voice_shared.hpcm_map.dev,
+			 "voice: HPCM WR send 0x0400100A slot %d addr %pad size %u\n",
+			 slot, &addr, VOICE_HPCM_WR_PERIOD_BYTES);
 	gpr_send_port_pkt(voice_shared.rx.port, pkt);
 }
 
@@ -493,6 +501,10 @@ static void q6apm_hpcm_rd_send(int slot)
 	cmd->buf_addr_msw = upper_32_bits(addr);
 	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
 	cmd->buf_size = VOICE_HPCM_RD_PERIOD_BYTES;
+	if (atomic_inc_return(&hpcm_cnt[1]) <= HPCM_LOG_FIRST)
+		dev_info(voice_shared.hpcm_map.dev,
+			 "voice: HPCM RD send 0x0400100B slot %d addr %pad size %u\n",
+			 slot, &addr, VOICE_HPCM_RD_PERIOD_BYTES);
 	gpr_send_port_pkt(voice_shared.tx.port, pkt);
 }
 
@@ -594,6 +606,10 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 	if ((off - region) % period)
 		return;
 	slot = (off - region) / period;
+	if (atomic_inc_return(&hpcm_cnt[rd ? 3 : 2]) <= HPCM_LOG_FIRST)
+		dev_info(voice_shared.hpcm_map.dev,
+			 "voice: HPCM %s DONE 0x0500100%c slot %d dsz %u\n",
+			 rd ? "RD" : "WR", rd ? '5' : '4', slot, dsz);
 
 	spin_lock_irqsave(&voice_shared.hpcm_lock, flags);
 	if (rd) {
@@ -1388,7 +1404,9 @@ static void q6apm_voice_hpcm_unmap(struct device *dev)
 		return;
 	if (m->handle)
 		ret = q6apm_voice_unmap(m, VOICE_HPCM_GRAPH_ID, &m->handle);
-	dev_info(dev, "voice: HPCM ring unmap status %d\n", ret);
+	dev_info(dev, "voice: HPCM ring unmap status %d (sends WR %d RD %d, DONE WR %d RD %d)\n",
+		 ret, atomic_read(&hpcm_cnt[0]), atomic_read(&hpcm_cnt[1]),
+		 atomic_read(&hpcm_cnt[2]), atomic_read(&hpcm_cnt[3]));
 	dma_free_coherent(dev, VOICE_HPCM_MAP_SIZE, m->buf, m->phys);
 	m->buf = NULL;
 	m->handle = 0;
@@ -1843,7 +1861,8 @@ static void q6apm_voice_linux_stop(struct snd_soc_component *component)
 	dev_info(component->dev, "voice: Linux RX/TX codec path stopped\n");
 }
 
-static int q6apm_voice_paired_start(struct snd_soc_component *component)
+static int q6apm_voice_paired_start(struct snd_soc_component *component,
+				    struct q6apm_dai_rtd *prtd)
 {
 	struct q6apm_dai_data *pdata;
 	struct device *dev = component->dev;
@@ -1938,6 +1957,13 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 			      "TX GRAPH_PREPARE");
 	if (ret)
 		goto err;
+	/* HPCM (1m): queue the RD slots before the TX start (the RD endpoint
+	 * is the TX graph's source; the TX start timed out with them queued after) */
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_hpcm_prime(dev, prtd);
+		if (ret)
+			goto err;
+	}
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
 			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_START");
@@ -1996,17 +2022,18 @@ static int q6apm_voice_start(struct snd_soc_component *component,
 		goto out;
 	}
 	if (!voice_shared.users) {
-		ret = q6apm_voice_paired_start(component);
+		ret = q6apm_voice_paired_start(component, prtd);
+		if (ret)
+			goto out;
+	}
+	/* the first stream primed inside the paired start (before TX START) */
+	if (voice_shared.users && voice_shared.hpcm_on) {
+		ret = q6apm_hpcm_prime(dev, prtd);
 		if (ret)
 			goto out;
 	}
 	voice_shared.users++;
 	prtd->voice_prepared = true;
-	if (voice_shared.hpcm_on) {
-		ret = q6apm_hpcm_prime(dev, prtd);
-		if (ret)
-			goto out;
-	}
 	dev_info(dev, "voice: shared voice graph prepared, users %d\n",
 		 voice_shared.users);
 	ret = 0;
