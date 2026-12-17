@@ -466,14 +466,16 @@ static void q6apm_hpcm_wr_send(int slot)
 	dma_addr_t addr = voice_shared.hpcm_map.addr + VOICE_HPCM_WR_OFF +
 			  slot * VOICE_HPCM_WR_PERIOD_BYTES;
 
-	if (!voice_shared.rx.port)
+	if (!voice_shared.tx.port)
 		return;
 	/* voice-hpcm 8 (F0919): token and flags as the stock PCM WR (q6apm_write_async):
 	 * token = buffer index | length << 16 (the DONE accounting reads the length), flags = NO_TIMESTAMP.
+	 * voice-hpcm 9 (F0920): sent from the TX port, the one the WR endpoint 0x43af is formatted,
+	 * prepared and started on (its format ack is "src 0x43af dst 0x2012"); the RX port sent no answer.
 	 */
 	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
 				   slot | (VOICE_HPCM_WR_PERIOD_BYTES << APM_WRITE_TOKEN_LEN_SHIFT),
-				   voice_shared.rx.port->id, MODULE_IID_CODEC_DMA_SOURCE);
+				   voice_shared.tx.port->id, MODULE_IID_CODEC_DMA_SOURCE);
 	if (IS_ERR(pkt))
 		return;
 	cmd = (void *)pkt + GPR_HDR_SIZE;
@@ -491,7 +493,7 @@ static void q6apm_hpcm_wr_send(int slot)
 			 "voice: first WR cmd: token 0x%08x flags 0x%x mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
 			 pkt->hdr.token, cmd->flags, cmd->mem_map_handle, cmd->buf_addr_msw,
 			 cmd->buf_addr_lsw, cmd->buf_size, sizeof(*cmd));
-	gpr_send_port_pkt(voice_shared.rx.port, pkt);
+	gpr_send_port_pkt(voice_shared.tx.port, pkt);
 }
 
 static void q6apm_hpcm_rd_send(int slot)
