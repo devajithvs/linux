@@ -1,4 +1,4 @@
-/* F0892 voice-tx38: 14-module combined voice open, 0x4598 kept, 0x4447 dropped, RX 0x41d4 pruned (45c0:1->41dd:2) */
+/* F0892 voice-tx38: 14-module combined voice open, 0x4598 kept, 0x4447 dropped, RX 0x41d4 pruned (45c0:1->41dd:2)
  * (stock RX 0xb0000044 + 0xb0000040 and TX 0xb000003f + 0xb00000b1,
  * 14 essential modules, logging/optional PP pruned);
  * 25 records, 2160 B, sha256 5e5cc46ae5b713f92649e2cbbee22db7afb3b8e072d578da0b0fae8f71d52801.
