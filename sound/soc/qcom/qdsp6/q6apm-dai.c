@@ -164,7 +164,9 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_PERIOD_BYTES)
 #define VOICE_HPCM_WR_OFF	0
 #define VOICE_HPCM_RD_OFF	VOICE_HPCM_RING_BYTES
-#define VOICE_HPCM_MAP_SIZE	(2 * VOICE_HPCM_RING_BYTES)
+/* The DSP maps shared memory in 4 KiB units (stock: 32,768 B); 30,720 B
+ * is rejected with status 2, so the map is rounded up. */
+#define VOICE_HPCM_MAP_SIZE	ALIGN(2 * VOICE_HPCM_RING_BYTES, 4096)
 enum { VOICE_HPCM_OFF, VOICE_HPCM_SILENT };
 
 struct q6apm_dai_rtd;
@@ -1040,8 +1042,13 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 	/* HPCM (1e): the RD endpoint's GRAPH_START needs the ring mapped. */
 	if (voice_shared.hpcm_on) {
 		ret = q6apm_voice_hpcm_map(dev, pdata);
-		if (ret)
-			return ret;
+		if (ret) {
+			/* the map port would leak and starve later opens (-28) */
+			if (map->port)
+				gpr_free_port(map->port);
+			map->port = NULL;
+			goto err;
+		}
 	}
 
 	vg->apm = apm;
