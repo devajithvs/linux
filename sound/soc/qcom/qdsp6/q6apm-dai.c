@@ -2281,6 +2281,8 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	int ret = 0;
 
 	if (prtd->voice && voice_shared.hpcm_on) {
+		dev_info(component->dev, "voice: HPCM trigger cmd %d stream %d\n",
+			 cmd, substream->stream);
 		switch (cmd) {
 		case SNDRV_PCM_TRIGGER_START:
 		case SNDRV_PCM_TRIGGER_RESUME:
@@ -2459,6 +2461,8 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->voice) {
+		dev_info(component->dev, "voice: DAI close stream %d (1o)\n",
+			 substream->stream);
 		atomic_set(&prtd->voice_running, 0);
 		hrtimer_cancel(&prtd->voice_timer);
 		q6apm_voice_cleanup(component, prtd);
