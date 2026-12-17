@@ -1453,8 +1453,9 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 	const u32 fs_factor[1] = { 1 };
 	int ret;
 
+	/* voice-hpcm 5 (F0915): the HPCM WR format is sent after TX GRAPH_PREPARE. */
 	if (capture && voice_shared.hpcm_on)
-		return q6apm_voice_hpcm_wr_fmt(dev, vg);
+		return 0;
 	if (capture) {
 		/* Stock 0x08001063 active-channel mask is {1, 4, 3} (F0879);
 		 * the three single-module params go in-band to dest 0x43af.
@@ -1959,6 +1960,11 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 			      "TX GRAPH_PREPARE");
 	if (ret)
 		goto err;
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_voice_hpcm_wr_fmt(dev, tx);
+		if (ret)
+			goto err;
+	}
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
 			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_START");
