@@ -1957,19 +1957,19 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 			      "TX GRAPH_PREPARE");
 	if (ret)
 		goto err;
-	/* HPCM (1m): queue the RD slots before the TX start (the RD endpoint
-	 * is the TX graph's source; the TX start timed out with them queued after) */
-	if (voice_shared.hpcm_on) {
-		ret = q6apm_hpcm_prime(dev, prtd);
-		if (ret)
-			goto err;
-	}
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START,
 			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_START");
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
+	/* HPCM (1n), stock order: the first stream's slots are queued after
+	 * both graphs have started, never before TX GRAPH_START */
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_hpcm_prime(dev, prtd);
+		if (ret)
+			goto err;
+	}
 
 	/* Post-start module enables 0x1000109a=1 on RX 0x42f8 (port 0x2010)
 	 * and TX 0x42f4 (port 0x2012), in-band to dest=iid (F0879).
