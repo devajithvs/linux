@@ -1023,13 +1023,18 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * VCPM's graph-info stays at the 4-proxy-SG combined open's budget
 	 * (F0873/F0872/F0869).
 	 */
-	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_open_nonproxy_spf,
-	       VG_OPEN_NONPROXY_LEN);
+	/* voice-hpcm 35 (F0952): Silent sends its own non-proxy open without the
+	 * 0x4167:15 -> 0x4448:2 edge, so 0x4597:1 is the only producer of 0x4448:2.
+	 * Off keeps the stock blob.
+	 */
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
+	       voice_shared.hpcm_on ? vg_hpcm_open_nonproxy_spf : vg_open_nonproxy_spf,
+	       voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
-				   VG_OPEN_NONPROXY_LEN);
+				   voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN);
 	dev_info(dev, "voice: RX TX non-proxy GRAPH_OPEN %u B status %d\n",
-		 VG_OPEN_NONPROXY_LEN, ret);
+		 voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN, ret);
 	if (ret)
 		return ret;
 
