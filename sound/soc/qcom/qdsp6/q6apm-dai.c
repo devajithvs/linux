@@ -677,6 +677,11 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 	schedule_work(&voice_shared.hpcm_work);
 }
 
+/* voice-hpcm 38 (F0955): buffer for the GET_CFG answer, filled by the callback below */
+#define VOICE_DIAG_CFG_MAX	128
+static u8 voice_diag_rsp[VOICE_DIAG_CFG_MAX];
+static u32 voice_diag_len;
+
 static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 				int op)
 {
@@ -687,6 +692,14 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 	struct apm_cmd_rsp_shared_mem_map_regions *rsp;
 
 	switch (hdr->opcode) {
+	case APM_CMD_RSP_GET_CFG:
+		/* voice-hpcm 38 (F0955): read-only GET_CFG answer, kept for the diagnostic below */
+		vg->result.opcode = hdr->opcode;
+		vg->result.status = 0;
+		voice_diag_len = min_t(u32, data->payload_size, VOICE_DIAG_CFG_MAX);
+		memcpy(voice_diag_rsp, data->payload, voice_diag_len);
+		wake_up(&vg->wait);
+		break;
 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
 		vg->result.opcode = hdr->opcode;
 		vg->result.status = 0;
@@ -783,6 +796,58 @@ static int q6apm_voice_send_sync(struct q6apm_voice *vg, struct gpr_pkt *pkt,
 out:
 	mutex_unlock(&vg->lock);
 	return rc;
+}
+
+/* voice-hpcm 38 (F0955): read-only APM_CMD_GET_CFG diagnostic. Queries the live media formats of the
+ * modules around 0x4448:2 after TX GRAPH_START and logs the raw answer words; it sets nothing.
+ */
+static int q6apm_voice_get_cfg(struct device *dev, struct q6apm_voice *vg,
+			       u32 iid, u32 pid)
+{
+	struct apm_module_param_data *p;
+	struct gpr_pkt *pkt;
+	int ret;
+	u32 i;
+
+	pkt = audioreach_alloc_apm_cmd_pkt(APM_MODULE_PARAM_DATA_SIZE,
+					   APM_CMD_GET_CFG, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	p->module_instance_id = iid;
+	p->param_id = pid;
+	p->param_size = VOICE_DIAG_CFG_MAX;
+	p->error_code = 0;
+	voice_diag_len = 0;
+	ret = q6apm_voice_send_sync(vg, pkt, APM_CMD_RSP_GET_CFG);
+	kfree(pkt);
+	dev_info(dev, "voice: GET_CFG iid 0x%x pid 0x%08x status %d len %u\n",
+		 iid, pid, ret, voice_diag_len);
+	if (ret)
+		return ret;
+	for (i = 0; i + 4 <= voice_diag_len; i += 16) {
+		const u32 *w = (const u32 *)&voice_diag_rsp[i];
+		u32 n = min_t(u32, 4, (voice_diag_len - i) / 4);
+
+		dev_info(dev, "voice: GET_CFG words @%u: %08x %08x %08x %08x (n %u)\n",
+			 i, w[0], n > 1 ? w[1] : 0, n > 2 ? w[2] : 0,
+			 n > 3 ? w[3] : 0, n);
+	}
+	return 0;
+}
+
+static void q6apm_voice_diag_formats(struct device *dev, struct q6apm_voice *vg)
+{
+	static const u32 iids[] = { 0x4167, 0x4448, 0x4596, 0x4597 };
+	static const u32 pids[] = { PARAM_ID_MEDIA_FORMAT, PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT };
+	u32 a, b;
+
+	dev_info(dev, "voice: GET_CFG diagnostic start (hpcm_on %d)\n", voice_shared.hpcm_on);
+	for (a = 0; a < ARRAY_SIZE(iids); a++)
+		for (b = 0; b < ARRAY_SIZE(pids); b++)
+			q6apm_voice_get_cfg(dev, vg, iids[a], pids[b]);
+	dev_info(dev, "voice: GET_CFG diagnostic done\n");
 }
 
 static int q6apm_voice_map(struct q6apm_voice *vg, u32 token,
@@ -2082,6 +2147,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
+	q6apm_voice_diag_formats(dev, tx);
 	/* HPCM (1n), stock order: the first stream's slots are queued after
 	 * both graphs have started, never before TX GRAPH_START */
 	if (voice_shared.hpcm_on) {
