@@ -170,7 +170,11 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
 #define VOICE_HPCM_WR_OFF	0
-#define VOICE_HPCM_RD_OFF	VOICE_HPCM_WR_RING_BYTES
+/* voice-hpcm 10 (F0921): the RD ring lives in the SH graph's own base map
+ * (voice_shared.map, token 22, 32 KiB) at offset 0, so the RD commands carry
+ * that map's handle (stock: the handle of the map made for the graph that
+ * holds the endpoint). The WR ring stays in hpcm_map (token 23, TX graph). */
+#define VOICE_HPCM_RD_OFF	0
 /* The DSP maps shared memory in 4 KiB units (stock: 32,768 B); an unrounded
  * size is rejected with status 2, so the map is rounded up. */
 #define VOICE_HPCM_MAP_SIZE	ALIGN(VOICE_HPCM_WR_RING_BYTES + VOICE_HPCM_RD_RING_BYTES, 4096)
@@ -500,7 +504,7 @@ static void q6apm_hpcm_rd_send(int slot)
 {
 	struct data_cmd_rd_sh_mem_ep_data_buffer_v2 *cmd;
 	struct gpr_pkt *pkt __free(kfree);
-	dma_addr_t addr = voice_shared.hpcm_map.addr + VOICE_HPCM_RD_OFF +
+	dma_addr_t addr = voice_shared.map.addr + VOICE_HPCM_RD_OFF +
 			  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
 	if (!voice_shared.sh.port)
@@ -512,7 +516,7 @@ static void q6apm_hpcm_rd_send(int slot)
 	cmd = (void *)pkt + GPR_HDR_SIZE;
 	cmd->buf_addr_lsw = lower_32_bits(addr);
 	cmd->buf_addr_msw = upper_32_bits(addr);
-	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
+	cmd->mem_map_handle = voice_shared.map.handle;
 	cmd->buf_size = VOICE_HPCM_RD_PERIOD_BYTES;
 	if (atomic_inc_return(&hpcm_cnt[1]) <= HPCM_LOG_FIRST)
 		dev_info(voice_shared.hpcm_map.dev,
@@ -549,7 +553,7 @@ static void q6apm_hpcm_rd_slot(struct q6apm_dai_rtd *prtd, int slot, u32 size)
 	u32 pos = prtd->hpcm_pos;
 	u32 bytes = snd_pcm_lib_buffer_bytes(sub);
 	u8 *dst = sub->runtime->dma_area + pos;
-	u8 *src = (u8 *)voice_shared.hpcm_map.buf + VOICE_HPCM_RD_OFF +
+	u8 *src = (u8 *)voice_shared.map.buf + VOICE_HPCM_RD_OFF +
 		  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
 	if (size > VOICE_HPCM_RD_PERIOD_BYTES)
@@ -599,10 +603,12 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 	u32 region = rd ? VOICE_HPCM_RD_OFF : VOICE_HPCM_WR_OFF;
 	u32 ring = rd ? VOICE_HPCM_RD_RING_BYTES : VOICE_HPCM_WR_RING_BYTES;
 	u32 period = rd ? VOICE_HPCM_RD_PERIOD_BYTES : VOICE_HPCM_WR_PERIOD_BYTES;
+	struct q6apm_voice *m = rd ? &voice_shared.map : &voice_shared.hpcm_map;
 	u64 addr, off;
 	unsigned long flags;
-	u32 dsz = 0;
+	u32 dsz = 0, status = 0, handle = 0;
 	int slot;
+	bool matched;
 
 	if (!payload)
 		return;
@@ -611,23 +617,33 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 			return;
 		addr = ((u64)w[2] << 32) | w[1];
 		dsz = w[4];
+		status = w[0];
+		handle = w[3];
 	} else {
 		if (size < 16)
 			return;
 		addr = ((u64)w[1] << 32) | w[0];
+		handle = w[2];
+		status = w[3];
 	}
-	if (addr < voice_shared.hpcm_map.addr)
+	matched = addr >= m->addr && addr - m->addr >= region &&
+		  addr - m->addr < region + ring;
+	off = matched ? addr - m->addr : 0;
+	if (!matched || (off - region) % period) {
+		if (atomic_read(&hpcm_cnt[rd ? 3 : 2]) < HPCM_LOG_FIRST)
+			dev_info(m->dev, "voice: HPCM %s DONE opcode 0x%08x addr %#llx not a slot (matched 0)\n",
+				 rd ? "RD" : "WR", rd ? DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 :
+				 DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2, addr);
 		return;
-	off = addr - voice_shared.hpcm_map.addr;
-	if (off < region || off >= region + ring)
-		return;
-	if ((off - region) % period)
-		return;
+	}
 	slot = (off - region) / period;
 	if (atomic_inc_return(&hpcm_cnt[rd ? 3 : 2]) <= HPCM_LOG_FIRST)
-		dev_info(voice_shared.hpcm_map.dev,
-			 "voice: HPCM %s DONE 0x0500100%c slot %d dsz %u\n",
-			 rd ? "RD" : "WR", rd ? '5' : '4', slot, dsz);
+		dev_info(m->dev,
+			 "voice: HPCM %s DONE opcode 0x%08x status %u addr %#llx handle 0x%x slot %d dsz %u matched 1 running %d; work calls snd_pcm_period_elapsed\n",
+			 rd ? "RD" : "WR",
+			 rd ? DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 :
+			 DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2,
+			 status, addr, handle, slot, dsz, voice_shared.hpcm_running);
 
 	spin_lock_irqsave(&voice_shared.hpcm_lock, flags);
 	if (rd) {
