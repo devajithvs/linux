@@ -1304,6 +1304,7 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 		struct media_format hdr;
 		struct payload_media_fmt_pcm pcm;
 		u8 map[2];
+		u8 pad[2];	/* GPR packets are 4-byte aligned (1h) */
 	} __packed;
 	struct hpcm_wr_fmt *fmt;
 	struct gpr_pkt *pkt __free(kfree);
