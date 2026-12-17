@@ -1101,8 +1101,20 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 			goto err;
 	}
 
-	if (voice_shared.hpcm_on)
+	if (voice_shared.hpcm_on) {
+		/* HPCM (F0902 3.2c): the RD endpoint on 0x4023 takes its buffer
+		 * config instead: 480 frames (10 ms at 48 kHz), no metadata flags.
+		 */
+		const u32 rd_cfg[2] = { 480, 0 };
+
+		ret = q6apm_voice_inband_cfg(dev, vg, "SH RD cfg",
+					     MODULE_IID_I2S_SINK,
+					     PARAM_ID_RD_SH_MEM_CFG, rd_cfg,
+					     sizeof(rd_cfg));
+		if (ret)
+			goto err;
 		goto hpcm_start;
+	}
 	ret = q6apm_voice_inband_cfg(dev, vg, "SH hw-ep mf",
 				     MODULE_IID_I2S_SINK,
 				     PARAM_ID_HW_EP_MF_CFG, i2s_mf,
