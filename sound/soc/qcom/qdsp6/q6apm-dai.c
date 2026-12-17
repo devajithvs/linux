@@ -1024,6 +1024,8 @@ static int q6apm_voice_map_port_start(struct device *dev, struct q6apm *apm,
 	return 0;
 }
 
+static int q6apm_voice_hpcm_map(struct device *dev, struct q6apm_dai_data *pdata);
+
 static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *vg,
@@ -1035,6 +1037,12 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 	ret = q6apm_voice_map_port_start(dev, apm, pdata, map);
 	if (ret)
 		return ret;
+	/* HPCM (1e): the RD endpoint's GRAPH_START needs the ring mapped. */
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_voice_hpcm_map(dev, pdata);
+		if (ret)
+			return ret;
+	}
 
 	vg->apm = apm;
 	vg->dev = dev;
@@ -1822,12 +1830,6 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component)
 				       &voice_shared.map);
 	if (ret)
 		goto err;
-
-	if (voice_shared.hpcm_on) {
-		ret = q6apm_voice_hpcm_map(dev, pdata);
-		if (ret)
-			goto err;
-	}
 
 	/* One 4-proxy-SG combined GRAPH_OPEN (F0880 full 2,432 B, fallback
 	 * 2,144 B) via the RX port, then each side's post-open SET_CFG.
