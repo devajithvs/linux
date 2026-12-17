@@ -1160,6 +1160,12 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 		goto err;
 	dev_info(dev, "voice: SH shared map handle %#x addr %pad size %u\n",
 		 vg->handle, &vg->addr, VOICE_MAP_SIZE);
+	/* The RD sends (addr, handle) and the RD copy (buf) read voice_shared.map;
+	 * give it the SH graph's own mapping (F0923).
+	 */
+	voice_shared.map.buf = vg->buf;
+	voice_shared.map.addr = vg->addr;
+	voice_shared.map.handle = vg->handle;
 
 	BUILD_BUG_ON(VG_SH_MIN_OPEN_LEN != 480);
 	BUILD_BUG_ON(VG_HPCM_SH_OPEN_LEN != 480);
