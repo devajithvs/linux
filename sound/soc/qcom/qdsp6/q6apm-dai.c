@@ -1976,8 +1976,10 @@ err:
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
-	q6apm_voice_shared_teardown(dev, sh);
+	/* the HPCM unmap is sent through the base map's port, which the
+	 * shared teardown frees: unmap first */
 	q6apm_voice_hpcm_unmap(dev);
+	q6apm_voice_shared_teardown(dev, sh);
 	return ret;
 }
 
@@ -2052,8 +2054,9 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 				 &voice_shared.tx, true,
 				 voice_tx_paired_sg,
 				 ARRAY_SIZE(voice_tx_paired_sg));
-	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
+	/* unmap before the shared teardown frees the base map's port */
 	q6apm_voice_hpcm_unmap(dev);
+	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
 	q6apm_lpass_sec_mi2s_clk_disable();
 	mutex_unlock(&voice_shared.lock);
 }
