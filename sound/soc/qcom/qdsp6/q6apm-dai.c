@@ -31,7 +31,6 @@
 #include "voice_sh_min_blob.h"
 #include "voice_hpcm_combined_blob.h"
 #include "voice_hpcm_nonproxy_blob.h"
-#include "voice_incall_music_blob.h"
 #include "voice_music_cal_blob.h"
 #include "voice_hpcm_sh_blob.h"
 #include <linux/workqueue.h>
@@ -82,7 +81,7 @@
 #define VOICE_TX_VCPM0_OFF	0x2c08
 #define VOICE_CFG_OFF		0x4000
 #define VOICE_TX_CFG_OFF	0x4400
-#define VOICE_MUSIC_CAL_OFF	0x5400	/* after the 840 B INCALL_MUSIC open at VOICE_GRAPH_OFF (F0934) */
+#define VOICE_MUSIC_CAL_OFF	0x6000	/* after the merged Silent combined open at VOICE_GRAPH_OFF (3,128 B, F0936) */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
@@ -962,6 +961,8 @@ static int q6apm_voice_post_open_cfg(struct device *dev,
 	return ret;
 }
 
+static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *tx);
+
 static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *rx,
@@ -1009,6 +1010,13 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	rx->open = true;
 	tx->open = true;
+
+	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open. */
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_voice_incall_music_cfg(dev, tx);
+		if (ret)
+			return ret;
+	}
 
 	/* Separate non-proxy GRAPH_OPEN for the hardware endpoint SGs
 	 * 0xb0000045 (RX) + 0xb0000039 (TX mic 0x43af): no proxy SGs, so
@@ -1904,20 +1912,16 @@ static void q6apm_voice_linux_stop(struct snd_soc_component *component)
  * opened before TX PREPARE and prepared/started before TX PREPARE (F0934), so the 0x4597:1 -> 0x458b:2 connection
  * links at TX prepare. INCALL_RECORD (0xb00000d0) is not opened in Silent playback (F0932: its START returns DSP status 1).
  */
-static int q6apm_voice_incall_music_open(struct device *dev, struct q6apm_voice *tx)
+/* voice-hpcm 21 (F0936): INCALL_MUSIC 0xb00000d6 is in the combined Silent GRAPH_OPEN
+ * (voice_hpcm_combined_blob.h, SUM 0x4557 wired in), so there is no separate open. This
+ * sends only its post-open SET_CFG.
+ */
+static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *tx)
 {
 	int ret;
 
-	BUILD_BUG_ON(VG_INCALL_MUSIC_OPEN_LEN != 840);
-	memcpy((u8 *)tx->buf + VOICE_GRAPH_OFF, vg_incall_music_open_spf,
-	       VG_INCALL_MUSIC_OPEN_LEN);
-	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
-				   tx->addr + VOICE_GRAPH_OFF, tx->handle,
-				   VG_INCALL_MUSIC_OPEN_LEN);
-	dev_info(dev, "voice: INCALL_MUSIC 0xb00000d6 GRAPH_OPEN %u B status %d\n",
-		 VG_INCALL_MUSIC_OPEN_LEN, ret);
-	if (ret)
-		return ret;
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_HPCM_OPEN_COMBINED_LEN > VOICE_MUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_MUSIC_CAL_OFF + VG_MUSIC_CAL_LEN > VOICE_MAP_SIZE);
 	voice_shared.incall_open = true;
 
 	/* F0934: stock post-open APM_CMD_SET_CFG for 0xb00000d6, 712 B, from MTP_cliffs_acdb_cal.acdb
@@ -2051,12 +2055,6 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: RX GRAPH STARTED status 0\n");
-
-	if (voice_shared.hpcm_on) {
-		ret = q6apm_voice_incall_music_open(dev, tx);
-		if (ret)
-			goto err;
-	}
 
 	ret = q6apm_voice_endpoint_cfg(dev, tx, VOICE_TX_CFG_OFF, true);
 	if (ret)
