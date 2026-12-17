@@ -1912,8 +1912,8 @@ static void q6apm_voice_linux_stop(struct snd_soc_component *component)
  * opened before TX PREPARE and prepared/started before TX PREPARE (F0934), so the 0x4597:1 -> 0x458b:2 connection
  * links at TX prepare. INCALL_RECORD (0xb00000d0) is not opened in Silent playback (F0932: its START returns DSP status 1).
  */
-/* voice-hpcm 21 (F0936): INCALL_MUSIC 0xb00000d6 is in the combined Silent GRAPH_OPEN
- * (voice_hpcm_combined_blob.h, SUM 0x4557 wired in), so there is no separate open. This
+/* voice-hpcm 22 (F0937): INCALL_MUSIC 0xb00000d6 is in the combined Silent GRAPH_OPEN
+ * (voice_hpcm_combined_blob.h, no SUM; 0x4597:1 -> 0x41ae:2), so there is no separate open. This
  * sends only its post-open SET_CFG.
  */
 static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *tx)
