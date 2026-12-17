@@ -1522,7 +1522,11 @@ static int q6apm_voice_endpoint_cfg(struct device *dev,
 		 * the three single-module params go in-band to dest 0x43af.
 		 */
 		const u32 cdma_cfg[3] = { 1, 4, 0x3 };
-		const u32 tx_ep_mf[3] = { 48000, 0x00020010, 1 };
+		/* voice-hpcm 37 (F0954): struct param_id_hw_ep_mf is {sample_rate, bit_width 16, num_channels,
+		 * data_format}. Stock 0x43af is {0xbb80, 0x00010010, 1}: 16-bit, ONE channel (the stock dump
+		 * dump-setcfg-tx-rx.txt line 6). The old word 0x00020010 declared two channels.
+		 */
+		const u32 tx_ep_mf[3] = { 48000, 0x00010010, 1 };
 
 		ret = q6apm_voice_inband_cfg(dev, vg, "TX endpoint intf",
 					     MODULE_IID_CODEC_DMA_SOURCE,
