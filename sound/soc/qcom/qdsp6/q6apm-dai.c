@@ -1086,15 +1086,20 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 	int ret;
 
 	BUILD_BUG_ON(VG_SH_MIN_CFG_LEN != 344);
-	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_min_cfg_spf,
-	       VG_SH_MIN_CFG_LEN);
-	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-				   vg->addr + VOICE_SH_CFG_OFF,
-				   vg->handle, VG_SH_MIN_CFG_LEN);
-	dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
-		 VG_SH_MIN_CFG_LEN, ret);
-	if (ret)
-		goto err;
+	/* HPCM (F0904): the stock SH SET_CFG configures iid 0x4023 as an I2S
+	 * sink, which the RD shared-memory endpoint rejects (-22). Skip it.
+	 */
+	if (!voice_shared.hpcm_on) {
+		memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_min_cfg_spf,
+		       VG_SH_MIN_CFG_LEN);
+		ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+					   vg->addr + VOICE_SH_CFG_OFF,
+					   vg->handle, VG_SH_MIN_CFG_LEN);
+		dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
+			 VG_SH_MIN_CFG_LEN, ret);
+		if (ret)
+			goto err;
+	}
 
 	if (voice_shared.hpcm_on)
 		goto hpcm_start;
@@ -1281,16 +1286,16 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	fmt->hdr.fmt_id = MEDIA_FMT_ID_PCM;
 	fmt->hdr.payload_size = sizeof(fmt->pcm) + sizeof(fmt->map);
 	fmt->pcm.sample_rate = 48000;
-	fmt->pcm.bit_width = 16;
+	fmt->pcm.bit_width = 32;
 	fmt->pcm.alignment = PCM_LSB_ALIGNED;
-	fmt->pcm.bits_per_sample = 16;
-	fmt->pcm.q_factor = 15;
+	fmt->pcm.bits_per_sample = 32;
+	fmt->pcm.q_factor = 31;
 	fmt->pcm.endianness = PCM_LITTLE_ENDIAN;
 	fmt->pcm.num_channels = 2;
 	fmt->map[0] = 1;	/* PCM_CHANNEL_L */
 	fmt->map[1] = 2;	/* PCM_CHANNEL_R */
 	ret = gpr_send_port_pkt(vg->port, pkt);
-	dev_info(dev, "voice: HPCM WR media format 48k S16 2ch to %#x status %d\n",
+	dev_info(dev, "voice: HPCM WR media format 48k S32 2ch to %#x status %d\n",
 		 MODULE_IID_CODEC_DMA_SOURCE, ret);
 	return ret;
 }
