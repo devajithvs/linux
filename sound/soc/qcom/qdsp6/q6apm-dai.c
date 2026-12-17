@@ -155,16 +155,19 @@ struct q6apm_voice_mgmt {
 
 /* Voice HPCM Mode (F0902, Entry 14 voice-hpcm): Silent = PCM in/out through the
  * shared-memory endpoints WR (0x43af, playback) and RD (0x4023, capture), no
- * speaker and no mic.  Ring: VOICE_HPCM_PERIODS slots of one 10 ms period per
- * direction (WR 3,840 B = 480 frames S32 stereo; RD 1,920 B = 480 frames S16
- * stereo) in one map under token VOICE_HPCM_GRAPH_ID.  In Silent both PCMs run
+ * speaker and no mic.  Ring in one map under token VOICE_HPCM_GRAPH_ID:
+ * WR 4 slots of 3,840 B (480 frames S32 stereo, 10 ms each) and RD 8 slots of
+ * 1,920 B (480 frames S16 stereo).  WR+RD = 30,720 B, so the map is the same
+ * 32,768 B that 1i mapped with a clean TX start; 1j's 8 WR slots (46,080 B,
+ * 49,152 B map) timed out the TX GRAPH_START (F0907).  In Silent both PCMs run
  * a fixed 10 ms period (1j); Off keeps the stock constraints.
  */
 #define VOICE_HPCM_GRAPH_ID	23
 #define VOICE_HPCM_PERIODS	8
+#define VOICE_HPCM_WR_PERIODS	4
 #define VOICE_HPCM_WR_PERIOD_BYTES	3840
 #define VOICE_HPCM_RD_PERIOD_BYTES	1920
-#define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
+#define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
 #define VOICE_HPCM_WR_OFF	0
 #define VOICE_HPCM_RD_OFF	VOICE_HPCM_WR_RING_BYTES
@@ -433,6 +436,12 @@ static u32 q6apm_hpcm_period_bytes(int stream)
 {
 	return stream == SNDRV_PCM_STREAM_PLAYBACK ? VOICE_HPCM_WR_PERIOD_BYTES :
 						       VOICE_HPCM_RD_PERIOD_BYTES;
+}
+
+static u32 q6apm_hpcm_periods(int stream)
+{
+	return stream == SNDRV_PCM_STREAM_PLAYBACK ? VOICE_HPCM_WR_PERIODS :
+						       VOICE_HPCM_PERIODS;
 }
 
 static void q6apm_hpcm_advance(struct q6apm_dai_rtd *prtd)
@@ -1392,27 +1401,28 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 	int s;
 
 	u32 period = q6apm_hpcm_period_bytes(sub->stream);
+	u32 periods = q6apm_hpcm_periods(sub->stream);
 
 	if (!sub->runtime->dma_area || !voice_shared.hpcm_map.buf ||
 	    snd_pcm_lib_period_bytes(sub) != period ||
-	    snd_pcm_lib_buffer_bytes(sub) % period) {
-		dev_err(dev, "voice: HPCM needs a %u B period dividing the buffer\n",
-			period);
+	    snd_pcm_lib_buffer_bytes(sub) != period * periods) {
+		dev_err(dev, "voice: HPCM needs %u periods of %u B\n",
+			periods, period);
 		return -EINVAL;
 	}
 	prtd->hpcm_pos = 0;
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		voice_shared.hpcm_play = prtd;
-		for (s = 0; s < VOICE_HPCM_PERIODS; s++)
+		for (s = 0; s < periods; s++)
 			q6apm_hpcm_wr_slot(prtd, s, false);
 	} else {
 		voice_shared.hpcm_cap = prtd;
-		for (s = 0; s < VOICE_HPCM_PERIODS; s++)
+		for (s = 0; s < periods; s++)
 			q6apm_hpcm_rd_send(s);
 	}
-	dev_info(dev, "voice: HPCM %s primed %d periods\n",
+	dev_info(dev, "voice: HPCM %s primed %u periods\n",
 		 sub->stream == SNDRV_PCM_STREAM_PLAYBACK ? "playback" : "capture",
-		 VOICE_HPCM_PERIODS);
+		 periods);
 	return 0;
 }
 
@@ -2347,16 +2357,18 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		runtime->hw = q6apm_dai_hardware_playback;
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		runtime->hw = q6apm_dai_hardware_capture;
-	/* HPCM Silent (1j): one fixed 10 ms period and the ring's 8 periods;
-	 * the stock capture minimum (6,144 B) would reject 1,920 B.
+	/* HPCM Silent: one fixed 10 ms period and the ring's period count per
+	 * stream (WR 4, RD 8); the stock capture minimum (6,144 B) would reject
+	 * 1,920 B.
 	 */
 	if (voice_shared.hpcm_on) {
 		u32 pb = q6apm_hpcm_period_bytes(substream->stream);
+		u32 pn = q6apm_hpcm_periods(substream->stream);
 
 		runtime->hw.period_bytes_min = pb;
 		runtime->hw.period_bytes_max = pb;
-		runtime->hw.periods_min = VOICE_HPCM_PERIODS;
-		runtime->hw.periods_max = VOICE_HPCM_PERIODS;
+		runtime->hw.periods_min = pn;
+		runtime->hw.periods_max = pn;
 	}
 
 	/* Ensure that buffer size is a multiple of period size */
