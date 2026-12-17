@@ -238,6 +238,9 @@ static struct {
 	struct q6apm_dai_rtd *hpcm_cap;
 	u8 hpcm_wr_done;
 	u8 hpcm_rd_done;
+	/* voice-hpcm 36 (F0953): one WR slot is submitted per 10 ms playback timer tick */
+	atomic_t hpcm_wr_ticks;
+	u8 hpcm_wr_next;
 	u32 hpcm_rd_size[VOICE_HPCM_PERIODS];
 	spinlock_t hpcm_lock;
 	struct work_struct hpcm_work;
@@ -582,7 +585,8 @@ static void q6apm_hpcm_work(struct work_struct *work)
 	struct q6apm_dai_rtd *play, *cap;
 	u32 sizes[VOICE_HPCM_PERIODS];
 	unsigned long flags;
-	u8 wr, rd;
+	u8 rd;
+	int ticks;
 	int s;
 
 	spin_lock_irqsave(&voice_shared.hpcm_lock, flags);
@@ -590,7 +594,6 @@ static void q6apm_hpcm_work(struct work_struct *work)
 		spin_unlock_irqrestore(&voice_shared.hpcm_lock, flags);
 		return;
 	}
-	wr = voice_shared.hpcm_wr_done;
 	rd = voice_shared.hpcm_rd_done;
 	voice_shared.hpcm_wr_done = 0;
 	voice_shared.hpcm_rd_done = 0;
@@ -599,9 +602,16 @@ static void q6apm_hpcm_work(struct work_struct *work)
 	cap = voice_shared.hpcm_cap;
 	spin_unlock_irqrestore(&voice_shared.hpcm_lock, flags);
 
+	/* voice-hpcm 36 (F0953): WR DONE only records the slot; the playback
+	 * timer tick submits the next WR slot, paced at 10 ms. */
+	ticks = atomic_xchg(&voice_shared.hpcm_wr_ticks, 0);
+	for (; ticks > 0 && play; ticks--) {
+		q6apm_hpcm_wr_slot(play, voice_shared.hpcm_wr_next, false);
+		voice_shared.hpcm_wr_next = (voice_shared.hpcm_wr_next + 1) %
+					    VOICE_HPCM_WR_PERIODS;
+	}
+
 	for (s = 0; s < VOICE_HPCM_PERIODS; s++) {
-		if ((wr & BIT(s)) && play)
-			q6apm_hpcm_wr_slot(play, s, true);
 		if ((rd & BIT(s)) && cap)
 			q6apm_hpcm_rd_slot(cap, s, sizes[s]);
 	}
@@ -1487,6 +1497,8 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 		voice_shared.hpcm_play = prtd;
 		for (s = 0; s < periods; s++)
 			q6apm_hpcm_wr_slot(prtd, s, false);
+		/* voice-hpcm 36 (F0953): the timer continues the WR ring after the primed slots */
+		voice_shared.hpcm_wr_next = periods % VOICE_HPCM_WR_PERIODS;
 	} else {
 		voice_shared.hpcm_cap = prtd;
 		for (s = 0; s < periods; s++)
@@ -2365,6 +2377,12 @@ static enum hrtimer_restart q6apm_voice_timer(struct hrtimer *timer)
 		hw_ptr -= runtime->buffer_size;
 	WRITE_ONCE(prtd->voice_hw_ptr, hw_ptr);
 
+	/* voice-hpcm 36 (F0953): Silent playback submits one WR slot per tick, in the work item */
+	if (voice_shared.hpcm_on && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		atomic_inc(&voice_shared.hpcm_wr_ticks);
+		schedule_work(&voice_shared.hpcm_work);
+	}
+
 	snd_pcm_period_elapsed(prtd->substream);
 	if (!atomic_read(&prtd->voice_running))
 		return HRTIMER_NORESTART;
@@ -2391,7 +2409,11 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 			spin_lock_irq(&voice_shared.hpcm_lock);
 			voice_shared.hpcm_running = true;
+			atomic_set(&voice_shared.hpcm_wr_ticks, 0);
 			spin_unlock_irq(&voice_shared.hpcm_lock);
+			/* voice-hpcm 36 (F0953): Silent playback is paced by the 10 ms timer */
+			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+				q6apm_voice_timer_start(prtd);
 			schedule_work(&voice_shared.hpcm_work);
 			return 0;
 		case SNDRV_PCM_TRIGGER_STOP:
@@ -2406,6 +2428,8 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 				 runtime->buffer_size);
 			if (atomic_inc_return(&hpcm_stop_dump) == 1)
 				dump_stack();
+			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+				q6apm_voice_timer_stop(prtd);
 			spin_lock_irq(&voice_shared.hpcm_lock);
 			voice_shared.hpcm_running = false;
 			voice_shared.hpcm_wr_done = 0;
