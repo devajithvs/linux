@@ -985,14 +985,14 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * blobs still timed out -110; probe the 15-module 2,208 B blob
 	 * restoring 0x4447 only.
 	 */
+	/* voice-hpcm 30 (F0947): the combined open is the stock 2,224 B blob in Silent too. */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
-	       voice_shared.hpcm_on ? vg_hpcm_open_combined_spf : vg_open_combined_fallback_spf,
-	       voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VG_OPEN_COMBINED_FALLBACK_LEN);
+	       vg_open_combined_fallback_spf, VG_OPEN_COMBINED_FALLBACK_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
-				   voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VOICE_OPEN_COMBINED_FALLBACK_LEN);
+				   VOICE_OPEN_COMBINED_FALLBACK_LEN);
 	dev_info(dev, "voice: RX TX combined 17-module GRAPH_OPEN %u B status %d\n",
-		 voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
+		 VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
 	if (ret)
 		return ret;
 	rx->open = true;
@@ -1169,7 +1169,8 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 
 	BUILD_BUG_ON(VG_SH_MIN_OPEN_LEN != 480);
 	BUILD_BUG_ON(VG_HPCM_SH_OPEN_LEN != 480);
-	sh_blob = voice_shared.hpcm_on ? vg_hpcm_sh_open_spf : vg_sh_min_open_spf;
+	/* voice-hpcm 30 (F0947): SH (0x4023 I2S sink) stays the stock open in Silent. */
+	sh_blob = vg_sh_min_open_spf;
 	memcpy((u8 *)vg->buf + VOICE_GRAPH_OFF, sh_blob,
 	       VG_SH_MIN_OPEN_LEN);
 	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_GRAPH_OPEN,
@@ -1195,35 +1196,19 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 	int ret;
 
 	BUILD_BUG_ON(VG_SH_MIN_CFG_LEN != 344);
-	/* HPCM (F0904): the stock SH SET_CFG configures iid 0x4023 as an I2S
-	 * sink, which the RD shared-memory endpoint rejects (-22). Skip it.
+	/* voice-hpcm 30 (F0947): the stock SH SET_CFG runs in Silent too, and
+	 * no RD endpoint cfg is sent (0x4023 stays the stock I2S sink).
 	 */
-	if (!voice_shared.hpcm_on) {
-		memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_min_cfg_spf,
-		       VG_SH_MIN_CFG_LEN);
-		ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
-					   vg->addr + VOICE_SH_CFG_OFF,
-					   vg->handle, VG_SH_MIN_CFG_LEN);
-		dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
-			 VG_SH_MIN_CFG_LEN, ret);
-		if (ret)
-			goto err;
-	}
+	memcpy((u8 *)vg->buf + VOICE_SH_CFG_OFF, vg_sh_min_cfg_spf,
+	       VG_SH_MIN_CFG_LEN);
+	ret = q6apm_voice_oob_send(dev, vg, APM_CMD_SET_CFG,
+				   vg->addr + VOICE_SH_CFG_OFF,
+				   vg->handle, VG_SH_MIN_CFG_LEN);
+	dev_info(dev, "voice: SH post-open SET_CFG %u B status %d\n",
+		 VG_SH_MIN_CFG_LEN, ret);
+	if (ret)
+		goto err;
 
-	if (voice_shared.hpcm_on) {
-		/* HPCM (F0902 3.2c): the RD endpoint on 0x4023 takes its buffer
-		 * config instead: 480 frames (10 ms at 48 kHz), no metadata flags.
-		 */
-		const u32 rd_cfg[2] = { 480, 0 };
-
-		ret = q6apm_voice_inband_cfg(dev, vg, "SH RD cfg",
-					     MODULE_IID_I2S_SINK,
-					     PARAM_ID_RD_SH_MEM_CFG, rd_cfg,
-					     sizeof(rd_cfg));
-		if (ret)
-			goto err;
-		goto hpcm_start;
-	}
 	ret = q6apm_voice_inband_cfg(dev, vg, "SH hw-ep mf",
 				     MODULE_IID_I2S_SINK,
 				     PARAM_ID_HW_EP_MF_CFG, i2s_mf,
@@ -1236,7 +1221,6 @@ static int q6apm_voice_shared_cfg_start(struct device *dev,
 				     sizeof(i2s_cfg));
 	if (ret)
 		goto err;
-	hpcm_start:
 	ret = q6apm_voice_mgmt(dev, vg, APM_CMD_GRAPH_START,
 			       voice_sh_sg, ARRAY_SIZE(voice_sh_sg));
 	dev_info(dev, "voice: SH GRAPH_START status %d\n", ret);
@@ -1489,9 +1473,8 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 		for (s = 0; s < periods; s++)
 			q6apm_hpcm_wr_slot(prtd, s, false);
 	} else {
+		/* voice-hpcm 30 (F0947): no RD buffers are primed in Silent (0x4023 stays stock). */
 		voice_shared.hpcm_cap = prtd;
-		for (s = 0; s < periods; s++)
-			q6apm_hpcm_rd_send(s);
 	}
 	dev_info(dev, "voice: HPCM %s primed %u periods\n",
 		 sub->stream == SNDRV_PCM_STREAM_PLAYBACK ? "playback" : "capture",
