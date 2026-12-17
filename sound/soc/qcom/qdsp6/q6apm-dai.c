@@ -934,6 +934,11 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	ret = q6apm_voice_post_open_cfg(dev, rx, false);
 	if (ret)
 		return ret;
+	/* HPCM (1g): the TX post-open SET_CFG carries the codec-DMA props of
+	 * 0x43af; that iid is the WR endpoint in Silent (DSP error 3, -22).
+	 */
+	if (voice_shared.hpcm_on)
+		return 0;
 	return q6apm_voice_post_open_cfg(dev, tx, true);
 }
 
