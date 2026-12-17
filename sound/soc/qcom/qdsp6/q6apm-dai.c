@@ -2489,6 +2489,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	struct q6apm_dai_data *pdata;
 	struct q6apm_dai_rtd *prtd;
 	unsigned int step;
+	bool silent;
 	int graph_id, ret;
 
 	graph_id = cpu_dai->driver->id;
@@ -2530,7 +2531,11 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	 * stream (WR 4, RD 8); the stock capture minimum (6,144 B) would reject
 	 * 1,920 B.
 	 */
-	if (voice_shared.hpcm_on) {
+	/* voice-hpcm 41 (F0958): hpcm_on is latched by the paired start, so a stale Silent value
+	 * (set at boot) would restrict the Off front end; the mode now selects the limits.
+	 */
+	silent = READ_ONCE(voice_shared.hpcm) == VOICE_HPCM_SILENT;
+	if (silent) {
 		u32 pb = q6apm_hpcm_period_bytes(substream->stream);
 		u32 pn = q6apm_hpcm_periods(substream->stream);
 
@@ -2568,7 +2573,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	/* setup 10ms latency to accommodate DSP restrictions: 480 frames at 48 kHz, 160 frames at the
 	 * Silent 16 kHz playback (voice-hpcm 41, F0958)
 	 */
-	step = (voice_shared.hpcm_on && substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ? 160 : 480;
+	step = (silent && substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ? 160 : 480;
 	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
@@ -3183,11 +3188,15 @@ static struct snd_soc_dai_driver q6apm_voice_dais[] = {
 		.id = VOICE_DAI_ID_PLAYBACK,
 		.playback = {
 			.stream_name = "VOICEMMODE1p",
-			.formats = SNDRV_PCM_FMTBIT_S32_LE,
-			.rates = SNDRV_PCM_RATE_48000,
-			.rate_min = 48000,
+			/* voice-hpcm 41 (F0958): the cpu DAI must admit the Silent 16 kHz S16_LE mono
+			 * front end, or ASoC's format intersection fails ("No matching formats"). Off
+			 * keeps 48 kHz S32_LE stereo; the front end limits the mode.
+			 */
+			.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+			.rates = SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_48000,
+			.rate_min = 16000,
 			.rate_max = 48000,
-			.channels_min = 2,
+			.channels_min = 1,
 			.channels_max = 2,
 		},
 	},
