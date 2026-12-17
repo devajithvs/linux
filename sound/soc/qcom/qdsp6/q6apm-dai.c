@@ -468,11 +468,16 @@ static void q6apm_hpcm_wr_send(int slot)
 
 	if (!voice_shared.rx.port)
 		return;
+	/* voice-hpcm 8 (F0919): token and flags as the stock PCM WR (q6apm_write_async):
+	 * token = buffer index | length << 16 (the DONE accounting reads the length), flags = NO_TIMESTAMP.
+	 */
 	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
-				   slot, voice_shared.rx.port->id, MODULE_IID_CODEC_DMA_SOURCE);
+				   slot | (VOICE_HPCM_WR_PERIOD_BYTES << APM_WRITE_TOKEN_LEN_SHIFT),
+				   voice_shared.rx.port->id, MODULE_IID_CODEC_DMA_SOURCE);
 	if (IS_ERR(pkt))
 		return;
 	cmd = (void *)pkt + GPR_HDR_SIZE;
+	cmd->flags = NO_TIMESTAMP;
 	cmd->buf_addr_lsw = lower_32_bits(addr);
 	cmd->buf_addr_msw = upper_32_bits(addr);
 	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
@@ -483,9 +488,9 @@ static void q6apm_hpcm_wr_send(int slot)
 			 slot, &addr, VOICE_HPCM_WR_PERIOD_BYTES);
 	if (atomic_read(&hpcm_cnt[0]) == 1)
 		dev_info(voice_shared.hpcm_map.dev,
-			 "voice: first WR cmd: mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
-			 cmd->mem_map_handle, cmd->buf_addr_msw, cmd->buf_addr_lsw,
-			 cmd->buf_size, sizeof(*cmd));
+			 "voice: first WR cmd: token 0x%08x flags 0x%x mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
+			 pkt->hdr.token, cmd->flags, cmd->mem_map_handle, cmd->buf_addr_msw,
+			 cmd->buf_addr_lsw, cmd->buf_size, sizeof(*cmd));
 	gpr_send_port_pkt(voice_shared.rx.port, pkt);
 }
 
