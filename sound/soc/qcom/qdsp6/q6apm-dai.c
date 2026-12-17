@@ -673,14 +673,14 @@ static int q6apm_voice_callback(const struct gpr_resp_pkt *data, void *priv,
 		if (result->opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT) {
 			dev_info(vg->apm->dev,
 				 "voice: WR format ack status %u token 0x%08x src 0x%x dst 0x%x (not in result slot)\n",
-				 result->status, hdr->token, hdr->src_port, hdr->dst_port);
+				 result->status, hdr->token, hdr->src_port, hdr->dest_port);
 			break;
 		}
 		vg->result.opcode = result->opcode;
 		vg->result.status = result->status;
 		dev_info(vg->apm->dev,
 			 "voice: basic result opcode 0x%08x status %u token 0x%08x src 0x%x dst 0x%x\n",
-			 result->opcode, result->status, hdr->token, hdr->src_port, hdr->dst_port);
+			 result->opcode, result->status, hdr->token, hdr->src_port, hdr->dest_port);
 		if (result->opcode == APM_CMD_SHARED_MEM_UNMAP_REGIONS &&
 		    !result->status) {
 			if (vg->map_out)
