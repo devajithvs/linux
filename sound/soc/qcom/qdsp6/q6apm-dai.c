@@ -32,6 +32,7 @@
 #include "voice_hpcm_combined_blob.h"
 #include "voice_hpcm_nonproxy_blob.h"
 #include "voice_incall_music_blob.h"
+#include "voice_music_cal_blob.h"
 #include "voice_hpcm_sh_blob.h"
 #include <linux/workqueue.h>
 
@@ -81,6 +82,7 @@
 #define VOICE_TX_VCPM0_OFF	0x2c08
 #define VOICE_CFG_OFF		0x4000
 #define VOICE_TX_CFG_OFF	0x4400
+#define VOICE_MUSIC_CAL_OFF	0x5400	/* after the 840 B INCALL_MUSIC open at VOICE_GRAPH_OFF (F0934) */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
@@ -1896,8 +1898,8 @@ static void q6apm_voice_linux_stop(struct snd_soc_component *component)
 }
 
 /* voice-hpcm 18 (F0933): PLAYBACK only. INCALL_MUSIC (0xb00000d6, WR 0x458e feeds voice TX MFC 0x458b) is
- * opened before TX PREPARE and prepared/started with TX, so the 0x4597:1 -> 0x458b:2 connection links at TX
- * prepare. INCALL_RECORD (0xb00000d0) is not opened in Silent playback (F0932: its START returns DSP status 1).
+ * opened before TX PREPARE and prepared/started before TX PREPARE (F0934), so the 0x4597:1 -> 0x458b:2 connection
+ * links at TX prepare. INCALL_RECORD (0xb00000d0) is not opened in Silent playback (F0932: its START returns DSP status 1).
  */
 static int q6apm_voice_incall_music_open(struct device *dev, struct q6apm_voice *tx)
 {
@@ -1914,7 +1916,16 @@ static int q6apm_voice_incall_music_open(struct device *dev, struct q6apm_voice 
 	if (ret)
 		return ret;
 	voice_shared.incall_open = true;
-	return 0;
+
+	/* F0934: stock post-open APM_CMD_SET_CFG for 0xb00000d6, 712 B, from MTP_cliffs_acdb_cal.acdb
+	 * (9 INCALL_MUSIC modules, 0x458f..0x4597; results/audio/2026-12-17-voice-hpcm19/). */
+	memcpy((u8 *)tx->buf + VOICE_MUSIC_CAL_OFF, vg_music_cal_spf, VG_MUSIC_CAL_LEN);
+	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG,
+				   tx->addr + VOICE_MUSIC_CAL_OFF, tx->handle,
+				   VG_MUSIC_CAL_LEN);
+	dev_info(dev, "voice: INCALL_MUSIC 0xb00000d6 post-open SET_CFG %u B status %d\n",
+		 VG_MUSIC_CAL_LEN, ret);
+	return ret;
 }
 
 static int q6apm_voice_incall_music_start(struct device *dev, struct q6apm_voice *tx)
@@ -2049,6 +2060,13 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 
+	/* F0934: INCALL_MUSIC PREPARE + WR fmt + START run before TX PREPARE (stock order) */
+	if (voice_shared.hpcm_on) {
+		ret = q6apm_voice_incall_music_start(dev, tx);
+		if (ret)
+			goto err;
+	}
+
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE,
 			      voice_tx_paired_sg, ARRAY_SIZE(voice_tx_paired_sg),
 			      "TX GRAPH_PREPARE");
@@ -2060,11 +2078,6 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
-	if (voice_shared.hpcm_on) {
-		ret = q6apm_voice_incall_music_start(dev, tx);
-		if (ret)
-			goto err;
-	}
 	/* HPCM (1n), stock order: the first stream's slots are queued after
 	 * both graphs have started, never before TX GRAPH_START */
 	if (voice_shared.hpcm_on) {
