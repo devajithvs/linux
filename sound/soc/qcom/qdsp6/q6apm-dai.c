@@ -2572,6 +2572,11 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		runtime->hw = q6apm_dai_hardware_playback;
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		runtime->hw = q6apm_dai_hardware_capture;
+	/* voice-hpcm 53 (F0968): hpcm_on is latched only at voice start, so an
+	 * open after an Off run read the stale value and kept the stock
+	 * constraints.  The open takes the mode from the control itself.
+	 */
+	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
 	/* HPCM Silent: one fixed 10 ms period and the ring's period count per
 	 * stream (WR 4, RD 8); the stock capture minimum (6,144 B) would reject
 	 * 1,920 B.
