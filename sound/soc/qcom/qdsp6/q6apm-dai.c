@@ -152,14 +152,12 @@ static const u32 voice_tx_music_sg[] = {
 	0xb000003f, 0xb00000b1, 0xb0000039, 0xb00000d6,
 };
 
-/* voice-hpcm 60 (F0974): INCALL_RECORD 0xb00000d0 is PREPARE/START/STOP/CLOSE on its own, not in the TX group */
-static const u32 voice_record_sg[] = {
-	0xb00000d0,
-};
-
-/* voice-hpcm 49 (F0964): Silent's RX group adds the 0xb0000041 splitter (0x4561) to the RX list */
+/* voice-hpcm 49 (F0964): Silent's RX group adds the 0xb0000041 splitter (0x4561) to the RX list.
+ * voice-hpcm 71 (F0985): INCALL_RECORD 0xb00000d0 joins it, so it is prepared, started, stopped and closed
+ * with its sole upstream producer 0xb0000041 on the RX port.
+ */
 static const u32 voice_rx_hpcm_sg[] = {
-	0xb0000045, 0xb0000044, 0xb0000040, 0xb0000041,
+	0xb0000045, 0xb0000044, 0xb0000040, 0xb0000041, 0xb00000d0,
 };
 
 static bool q6apm_voice_sg_in(const u32 *sgs, int nsg, u32 sg)
@@ -247,8 +245,6 @@ static struct {
 	int hpcm;
 	bool hpcm_on;
 	bool incall_open;
-	/* voice-hpcm 60 (F0974): 0xb00000d0 was PREPARE/START-ed, so teardown must stop and close it */
-	bool record_started;
 	/* voice-hpcm 68 (F0982): one flag per stream; a CAPTURE STOP must not stop PLAYBACK WR sends */
 	bool hpcm_play_running;
 	bool hpcm_cap_running;
@@ -496,6 +492,8 @@ static void q6apm_hpcm_advance(struct q6apm_dai_rtd *prtd)
 static atomic_t hpcm_cnt[4];	/* 0 WR send, 1 RD send, 2 WR DONE, 3 RD DONE */
 static atomic_t hpcm_stop_dump = ATOMIC_INIT(0);
 #define HPCM_LOG_FIRST 8
+/* voice-hpcm 71 (F0985): RD send and RD DONE events are logged for the first 32 */
+#define HPCM_RD_LOG_FIRST 32
 
 static void q6apm_hpcm_wr_send(int slot)
 {
@@ -552,7 +550,7 @@ static void q6apm_hpcm_rd_send(int slot)
 	cmd->buf_addr_msw = upper_32_bits(addr);
 	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
 	cmd->buf_size = VOICE_HPCM_RD_PERIOD_BYTES;
-	if (atomic_inc_return(&hpcm_cnt[1]) <= HPCM_LOG_FIRST)
+	if (atomic_inc_return(&hpcm_cnt[1]) <= HPCM_RD_LOG_FIRST)
 		dev_info(voice_shared.hpcm_map.dev,
 			 "voice: HPCM RD send 0x0400100B slot %d addr %pad size %u\n",
 			 slot, &addr, VOICE_HPCM_RD_PERIOD_BYTES);
@@ -671,14 +669,14 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 		  addr - m->addr < region + ring;
 	off = matched ? addr - m->addr : 0;
 	if (!matched || (off - region) % period) {
-		if (atomic_read(&hpcm_cnt[rd ? 3 : 2]) < HPCM_LOG_FIRST)
+		if (atomic_read(&hpcm_cnt[rd ? 3 : 2]) < (rd ? HPCM_RD_LOG_FIRST : HPCM_LOG_FIRST))
 			dev_info(m->dev, "voice: HPCM %s DONE opcode 0x%08x addr %#llx not a slot (matched 0)\n",
 				 rd ? "RD" : "WR", rd ? DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2 :
 				 DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2, addr);
 		return;
 	}
 	slot = (off - region) / period;
-	if (atomic_inc_return(&hpcm_cnt[rd ? 3 : 2]) <= HPCM_LOG_FIRST)
+	if (atomic_inc_return(&hpcm_cnt[rd ? 3 : 2]) <= (rd ? HPCM_RD_LOG_FIRST : HPCM_LOG_FIRST))
 		dev_info(m->dev,
 			 "voice: HPCM %s DONE opcode 0x%08x status %u addr %#llx handle 0x%x slot %d dsz %u matched 1 running %d; work calls snd_pcm_period_elapsed\n",
 			 rd ? "RD" : "WR",
@@ -1988,7 +1986,7 @@ static int q6apm_voice_tx_prepare_start(struct device *dev, struct q6apm_voice *
 {
 	const u32 *sgs = music ? voice_tx_music_sg : voice_tx_paired_sg;
 	int nsg = music ? ARRAY_SIZE(voice_tx_music_sg) : ARRAY_SIZE(voice_tx_paired_sg);
-	int ret, ret_rec, ret_rec_start;
+	int ret;
 
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, sgs, nsg,
 			      "TX GRAPH_PREPARE");
@@ -1999,34 +1997,14 @@ static int q6apm_voice_tx_prepare_start(struct device *dev, struct q6apm_voice *
 		if (ret)
 			return ret;
 	}
-	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START, sgs, nsg,
-			      "TX GRAPH_START");
-	if (ret || !music)
-		return ret;
-
-	/* F0974: INCALL_RECORD 0xb00000d0 gets its own PREPARE and START after the TX START. Failures are logged,
-	 * not returned: the record graph is bisected, not required for the prepare to succeed.
-	 */
-	voice_shared.record_started = true;
-	ret_rec = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_record_sg,
-				  ARRAY_SIZE(voice_record_sg), "INCALL_RECORD PREPARE");
-	ret_rec_start = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START, voice_record_sg,
-					ARRAY_SIZE(voice_record_sg), "INCALL_RECORD START");
-	dev_info(dev, "voice: INCALL_RECORD PREPARE %d START %d (F0974)\n", ret_rec, ret_rec_start);
-	return 0;
+	return q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START, sgs, nsg,
+			       "TX GRAPH_START");
 }
 
 /* voice-hpcm 20 (F0935): TX and INCALL_MUSIC are stopped and closed in one call each. */
 static void q6apm_voice_tx_teardown(struct device *dev, struct q6apm_voice *tx)
 {
 	bool music = voice_shared.incall_open;
-
-	/* F0974: 0xb00000d0 is not in the TX group any more; stop and close it first, with the TX vg handle */
-	if (voice_shared.record_started && tx && tx->port && tx->buf) {
-		q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_STOP, voice_record_sg, ARRAY_SIZE(voice_record_sg));
-		q6apm_voice_mgmt(dev, tx, APM_CMD_GRAPH_CLOSE, voice_record_sg, ARRAY_SIZE(voice_record_sg));
-	}
-	voice_shared.record_started = false;
 
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_CAPTURE, tx, true,
 				 music ? voice_tx_music_sg : voice_tx_paired_sg,
