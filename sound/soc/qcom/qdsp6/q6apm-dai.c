@@ -195,11 +195,9 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
 #define VOICE_HPCM_WR_OFF	0
-/* voice-hpcm 10 (F0921): the RD ring lives in the SH graph's own base map
- * (voice_shared.map, token 22, 32 KiB) at offset 0, so the RD commands carry
- * that map's handle (stock: the handle of the map made for the graph that
- * holds the endpoint). The WR ring stays in hpcm_map (token 23, TX graph). */
-#define VOICE_HPCM_RD_OFF	0
+/* voice-hpcm 62 (F0976): the RD ring sits in hpcm_map (token 23) after the WR
+ * ring, and the RD commands go to the TX port with hpcm_map's handle. */
+#define VOICE_HPCM_RD_OFF	VOICE_HPCM_WR_RING_BYTES
 /* The DSP maps shared memory in 4 KiB units (stock: 32,768 B); an unrounded
  * size is rejected with status 2, so the map is rounded up. */
 #define VOICE_HPCM_MAP_SIZE	ALIGN(VOICE_HPCM_WR_RING_BYTES + VOICE_HPCM_RD_RING_BYTES, 4096)
@@ -535,19 +533,19 @@ static void q6apm_hpcm_rd_send(int slot)
 {
 	struct data_cmd_rd_sh_mem_ep_data_buffer_v2 *cmd;
 	struct gpr_pkt *pkt __free(kfree);
-	dma_addr_t addr = voice_shared.map.addr + VOICE_HPCM_RD_OFF +
+	dma_addr_t addr = voice_shared.hpcm_map.addr + VOICE_HPCM_RD_OFF +
 			  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
-	if (!voice_shared.sh.port)
+	if (!voice_shared.tx.port)
 		return;
 	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
-				   slot, voice_shared.sh.port->id, VOICE_INCALL_RD_IID);
+				   slot, voice_shared.tx.port->id, VOICE_INCALL_RD_IID);
 	if (IS_ERR(pkt))
 		return;
 	cmd = (void *)pkt + GPR_HDR_SIZE;
 	cmd->buf_addr_lsw = lower_32_bits(addr);
 	cmd->buf_addr_msw = upper_32_bits(addr);
-	cmd->mem_map_handle = voice_shared.map.handle;
+	cmd->mem_map_handle = voice_shared.hpcm_map.handle;
 	cmd->buf_size = VOICE_HPCM_RD_PERIOD_BYTES;
 	if (atomic_inc_return(&hpcm_cnt[1]) <= HPCM_LOG_FIRST)
 		dev_info(voice_shared.hpcm_map.dev,
@@ -558,7 +556,7 @@ static void q6apm_hpcm_rd_send(int slot)
 			 "voice: first RD cmd: mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
 			 cmd->mem_map_handle, cmd->buf_addr_msw, cmd->buf_addr_lsw,
 			 cmd->buf_size, sizeof(*cmd));
-	gpr_send_port_pkt(voice_shared.sh.port, pkt);
+	gpr_send_port_pkt(voice_shared.tx.port, pkt);
 }
 
 static void q6apm_hpcm_wr_slot(struct q6apm_dai_rtd *prtd, int slot, bool elapsed)
@@ -584,7 +582,7 @@ static void q6apm_hpcm_rd_slot(struct q6apm_dai_rtd *prtd, int slot, u32 size)
 	u32 pos = prtd->hpcm_pos;
 	u32 bytes = snd_pcm_lib_buffer_bytes(sub);
 	u8 *dst = sub->runtime->dma_area + pos;
-	u8 *src = (u8 *)voice_shared.map.buf + VOICE_HPCM_RD_OFF +
+	u8 *src = (u8 *)voice_shared.hpcm_map.buf + VOICE_HPCM_RD_OFF +
 		  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
 	if (size > VOICE_HPCM_RD_PERIOD_BYTES)
@@ -641,7 +639,7 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 	u32 region = rd ? VOICE_HPCM_RD_OFF : VOICE_HPCM_WR_OFF;
 	u32 ring = rd ? VOICE_HPCM_RD_RING_BYTES : VOICE_HPCM_WR_RING_BYTES;
 	u32 period = rd ? VOICE_HPCM_RD_PERIOD_BYTES : VOICE_HPCM_WR_PERIOD_BYTES;
-	struct q6apm_voice *m = rd ? &voice_shared.map : &voice_shared.hpcm_map;
+	struct q6apm_voice *m = &voice_shared.hpcm_map;
 	u64 addr, off;
 	unsigned long flags;
 	u32 dsz = 0, status = 0, handle = 0;
@@ -1211,8 +1209,8 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 		goto err;
 	dev_info(dev, "voice: SH shared map handle %#x addr %pad size %u\n",
 		 vg->handle, &vg->addr, VOICE_MAP_SIZE);
-	/* The RD sends (addr, handle) and the RD copy (buf) read voice_shared.map;
-	 * give it the SH graph's own mapping (F0923).
+	/* voice_shared.map is still set for the SH graph's own mapping (F0923);
+	 * the RD ring no longer reads it (F0976).
 	 */
 	voice_shared.map.buf = vg->buf;
 	voice_shared.map.addr = vg->addr;
