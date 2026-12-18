@@ -498,6 +498,10 @@ static void q6apm_hpcm_advance(struct q6apm_dai_rtd *prtd)
 
 /* 1m debug: counts and first sends/DONE events of the HPCM data path */
 static atomic_t hpcm_cnt[4];	/* 0 WR send, 1 RD send, 2 WR DONE, 3 RD DONE */
+/* voice-callmusic F1031: WR counters, once per second, outside the HPCM_LOG_FIRST cap */
+static atomic_t hpcm_timer_cnt;	/* playback hrtimer ticks */
+static u64 hpcm_rate_next_ns;
+static u32 hpcm_last_done_status;
 static atomic_t hpcm_stop_dump = ATOMIC_INIT(0);
 #define HPCM_LOG_FIRST 8
 /* voice-hpcm 71 (F0985): RD send and RD DONE events are logged for the first 32 */
@@ -684,6 +688,8 @@ static void q6apm_hpcm_done(const void *payload, u32 size, bool rd)
 		return;
 	}
 	slot = (off - region) / period;
+	if (!rd)
+		hpcm_last_done_status = status;
 	if (atomic_inc_return(&hpcm_cnt[rd ? 3 : 2]) <= (rd ? HPCM_RD_LOG_FIRST : HPCM_LOG_FIRST))
 		dev_info(m->dev,
 			 "voice: HPCM %s DONE opcode 0x%08x status %u addr %#llx handle 0x%x slot %d dsz %u matched 1 running %d; work calls snd_pcm_period_elapsed\n",
@@ -900,6 +906,11 @@ static int q6apm_voice_oob_send(struct device *dev, struct q6apm_voice *vg,
 	struct gpr_pkt *pkt;
 	int ret;
 
+	/* voice-callmusic F1031: caller of every voice GRAPH_OPEN */
+	if (opcode == APM_CMD_GRAPH_OPEN) {
+		dev_info(dev, "voice: F1031 GRAPH_OPEN send (voice oob) from:\n");
+		dump_stack();
+	}
 	pkt = audioreach_alloc_apm_cmd_pkt(0, opcode, 0);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
@@ -2493,6 +2504,23 @@ static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
  * events, so drive the ALSA hw pointer from a period hrtimer: callers such
  * as arecord then complete normally instead of starving at pcm_read.
  */
+static void q6apm_hpcm_wr_rate(struct q6apm_dai_rtd *prtd)
+{
+	struct snd_pcm_runtime *rt = prtd->substream->runtime;
+	u64 now = ktime_get_ns();
+
+	if (now < hpcm_rate_next_ns)
+		return;
+	hpcm_rate_next_ns = now + NSEC_PER_SEC;
+	dev_info(voice_shared.hpcm_map.dev,
+		 "voice: HPCM WR 1s: timer_ticks %d wr_ticks_pending %d sends %d DONE %d last_done_status %u "
+		 "hw_ptr %lu appl_ptr %lu running play %d timer %d\n",
+		 atomic_read(&hpcm_timer_cnt), atomic_read(&voice_shared.hpcm_wr_ticks),
+		 atomic_read(&hpcm_cnt[0]), atomic_read(&hpcm_cnt[2]), hpcm_last_done_status,
+		 (unsigned long)rt->status->hw_ptr, (unsigned long)rt->control->appl_ptr,
+		 voice_shared.hpcm_play_running, atomic_read(&prtd->voice_running));
+}
+
 static void q6apm_voice_timer_stop(struct q6apm_dai_rtd *prtd)
 {
 	atomic_set(&prtd->voice_running, 0);
@@ -2527,6 +2555,8 @@ static enum hrtimer_restart q6apm_voice_timer(struct hrtimer *timer)
 	 * which advances the hw pointer and reports the period after the memcpy. */
 	if (q6apm_hpcm_wr_path(prtd->substream) && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		atomic_inc(&voice_shared.hpcm_wr_ticks);
+		atomic_inc(&hpcm_timer_cnt);
+		q6apm_hpcm_wr_rate(prtd);
 		schedule_work(&voice_shared.hpcm_work);
 		goto rearm;
 	}

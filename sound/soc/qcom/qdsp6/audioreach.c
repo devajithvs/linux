@@ -519,6 +519,9 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	mc_sz =	APM_MOD_CONN_PSIZE(mcon, num_connections);
 
 	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz;
+	/* voice-callmusic F1031: caller of every GRAPH_OPEN built here */
+	pr_info("F1031 GRAPH_OPEN build payload %u B\n", payload_size);
+	dump_stack();
 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_GRAPH_OPEN, 0);
 	if (IS_ERR(pkt))
 		return pkt;
