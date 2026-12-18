@@ -107,6 +107,8 @@
 /* voice-hpcm 14 (F0929): Silent WR/RD endpoints in the INCALL graphs */
 #define VOICE_INCALL_WR_IID	0x458e
 #define VOICE_INCALL_RD_IID	0x455d
+#define VOICE_INCALL_CNV_IID	0x455a	/* PCM_CNV in INCALL_RECORD 0xb00000d0 (F0973) */
+#define VOICE_INCALL_ENC_IID	0x455b	/* PCM_ENC in INCALL_RECORD 0xb00000d0 (F0973) */
 #define VOICE_RECORD_CAL_OFF	0x6a00	/* INCALL_RECORD SET_CFG on tx, after the combined open (F0964) */
 #define VOICE_SHARED_GRAPH_ID	22
 #define VOICE_SH_CFG_OFF	0x1800
@@ -2018,10 +2020,43 @@ static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice 
 		 VG_RECORD_CAL_LEN, ret);
 	if (ret)
 		return ret;
-	return q6apm_voice_inband_cfg(dev, tx, "INCALL RD cfg",
-				      VOICE_INCALL_RD_IID,
-				      PARAM_ID_RD_SH_MEM_CFG, rd_cfg,
-				      sizeof(rd_cfg));
+	ret = q6apm_voice_inband_cfg(dev, tx, "INCALL RD cfg",
+				     VOICE_INCALL_RD_IID,
+				     PARAM_ID_RD_SH_MEM_CFG, rd_cfg,
+				     sizeof(rd_cfg));
+	if (ret)
+		return ret;
+
+	/* F0973: PCM output format for PCM_CNV and PCM_ENC: 2 ch, 16-bit, LSB aligned, ch_map {1, 2}. */
+	struct {
+		struct param_id_pcm_output_format_cfg hdr;
+		struct payload_pcm_output_format_cfg fmt;
+		u8 ch_map[2];
+	} __packed pcm = {
+		.hdr = {
+			.data_format = DATA_FORMAT_FIXED_POINT,
+			.fmt_id = MEDIA_FMT_ID_PCM,
+			.payload_size = sizeof(struct payload_pcm_output_format_cfg) + 2,
+		},
+		.fmt = {
+			.bit_width = 16,
+			.alignment = PCM_LSB_ALIGNED,
+			.bits_per_sample = 16,
+			.q_factor = 15,
+			.endianness = PCM_LITTLE_ENDIAN,
+			.interleaved = 1,
+			.reserved = 0,
+			.num_channels = 2,
+		},
+		.ch_map = { 1, 2 },
+	};
+	int ret_cnv, ret_enc;
+
+	ret_cnv = q6apm_voice_inband_cfg(dev, tx, "INCALL PCM_CNV fmt", VOICE_INCALL_CNV_IID,
+					 PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &pcm, sizeof(pcm));
+	ret_enc = q6apm_voice_inband_cfg(dev, tx, "INCALL PCM_ENC fmt", VOICE_INCALL_ENC_IID,
+					 PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &pcm, sizeof(pcm));
+	return ret_cnv ? ret_cnv : ret_enc;
 }
 
 /* voice-hpcm 49 (F0964): Silent's RX group includes 0xb0000041; Off keeps the stock three SGs. */
