@@ -250,6 +250,8 @@ static struct {
 	int hpcm;
 	bool hpcm_on;
 	bool callmusic;
+	/* voice-callmusic F1029: CallMusic holds the shared graph as one user until the mode goes Off */
+	bool call_hold;
 	bool incall_open;
 	/* voice-hpcm 68 (F0982): one flag per stream; a CAPTURE STOP must not stop PLAYBACK WR sends */
 	bool hpcm_play_running;
@@ -2280,6 +2282,13 @@ static int q6apm_voice_start(struct snd_soc_component *component,
 		if (ret)
 			goto out;
 	}
+	/* voice-callmusic F1029: in CallMusic the graph is held as one user (taken after the prime above), so the
+	 * playback FE's close does not tear the graph down while the call is up; released by the mode going Off. */
+	if (voice_shared.callmusic && !voice_shared.call_hold) {
+		voice_shared.call_hold = true;
+		voice_shared.users++;
+		dev_info(dev, "voice: CallMusic call hold, users %d\n", voice_shared.users);
+	}
 	voice_shared.users++;
 	prtd->voice_prepared = true;
 	dev_info(dev, "voice: shared voice graph prepared, users %d\n",
@@ -2288,6 +2297,22 @@ static int q6apm_voice_start(struct snd_soc_component *component,
 out:
 	mutex_unlock(&voice_shared.lock);
 	return ret;
+}
+
+/* voice-callmusic F1029: the shared teardown (caller holds voice_shared.lock and users is 0). */
+static void q6apm_voice_shared_down(struct snd_soc_component *component)
+{
+	struct device *dev = component->dev;
+
+	q6apm_voice_linux_stop(component);
+	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
+				 &voice_shared.rx, false,
+				 q6apm_voice_rx_sgs(), q6apm_voice_rx_nsg());
+	q6apm_voice_tx_teardown(dev, &voice_shared.tx);
+	/* unmap before the shared teardown frees the base map's port */
+	q6apm_voice_hpcm_unmap(dev);
+	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
+	q6apm_lpass_sec_mi2s_clk_disable();
 }
 
 static void q6apm_voice_cleanup(struct snd_soc_component *component,
@@ -2308,7 +2333,8 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 			voice_shared.hpcm_play = NULL;
 		if (voice_shared.hpcm_cap == prtd)
 			voice_shared.hpcm_cap = NULL;
-		if (voice_shared.users <= 1) {
+		/* voice-callmusic F1029: the call hold is one user, so the last FE is users 2 */
+		if (voice_shared.users <= (voice_shared.call_hold ? 2 : 1)) {
 			voice_shared.hpcm_play_running = false;
 			voice_shared.hpcm_cap_running = false;
 			voice_shared.hpcm_running = false;
@@ -2323,15 +2349,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 		mutex_unlock(&voice_shared.lock);
 		return;
 	}
-	q6apm_voice_linux_stop(component);
-	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
-				 &voice_shared.rx, false,
-				 q6apm_voice_rx_sgs(), q6apm_voice_rx_nsg());
-	q6apm_voice_tx_teardown(dev, &voice_shared.tx);
-	/* unmap before the shared teardown frees the base map's port */
-	q6apm_voice_hpcm_unmap(dev);
-	q6apm_voice_shared_teardown(dev, &voice_shared.sh);
-	q6apm_lpass_sec_mi2s_clk_disable();
+	q6apm_voice_shared_down(component);
 	mutex_unlock(&voice_shared.lock);
 }
 
@@ -3377,6 +3395,12 @@ static int q6apm_voice_hpcm_put(struct snd_kcontrol *kcontrol,
 	if (val < VOICE_HPCM_OFF || val > VOICE_HPCM_CALLMUSIC)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
+	/* voice-callmusic F1029: leaving CallMusic releases the call hold (the last user) and tears the graph down */
+	if (voice_shared.call_hold && val != VOICE_HPCM_CALLMUSIC && voice_shared.users == 1) {
+		voice_shared.call_hold = false;
+		voice_shared.users = 0;
+		q6apm_voice_shared_down(snd_kcontrol_chip(kcontrol));
+	}
 	if (voice_shared.users) {
 		ret = -EBUSY;
 	} else if (voice_shared.hpcm != val) {
