@@ -109,6 +109,8 @@
 #define VOICE_INCALL_RD_IID	0x455d
 #define VOICE_INCALL_CNV_IID	0x455a	/* PCM_CNV in INCALL_RECORD 0xb00000d0 (F0973) */
 #define VOICE_INCALL_ENC_IID	0x455b	/* PCM_ENC in INCALL_RECORD 0xb00000d0 (F0973) */
+#define VOICE_INCALL_MUSIC_DEC_IID	0x4590	/* PCM_DEC in INCALL_MUSIC 0xb00000d6 (voice-hpcm 66) */
+#define VOICE_INCALL_MUSIC_CNV_IID	0x4591	/* PCM_CNV in INCALL_MUSIC 0xb00000d6 (voice-hpcm 66) */
 #define VOICE_RECORD_CAL_OFF	0x6a00	/* INCALL_RECORD SET_CFG on tx, after the combined open (F0964) */
 #define VOICE_SHARED_GRAPH_ID	22
 #define VOICE_SH_CFG_OFF	0x1800
@@ -988,6 +990,10 @@ static int q6apm_voice_post_open_cfg(struct device *dev,
 
 static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *tx);
 static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice *tx);
+static void q6apm_voice_incall_music_pcm_fmt(struct device *dev, struct q6apm_voice *tx);
+static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
+				  const char *label, u32 iid, u32 pid,
+				  const void *val, u32 bytes);
 
 static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
@@ -1042,6 +1048,8 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		ret = q6apm_voice_incall_music_cfg(dev, tx);
 		if (ret)
 			return ret;
+		/* voice-hpcm 66: PCM output format on INCALL_MUSIC PCM_DEC and PCM_CNV; a failure does not stop the open */
+		q6apm_voice_incall_music_pcm_fmt(dev, tx);
 		/* voice-hpcm 49 (F0964): INCALL_RECORD 0xb00000d0 is in this open; its cal and RD cfg follow it */
 		ret = q6apm_voice_incall_record_cfg(dev, tx);
 		if (ret)
@@ -1970,6 +1978,43 @@ static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *
 	dev_info(dev, "voice: INCALL_MUSIC 0xb00000d6 post-open SET_CFG %u B status %d\n",
 		 VG_MUSIC_CAL_LEN, ret);
 	return ret;
+}
+
+/* voice-hpcm 66: PARAM_ID_PCM_OUTPUT_FORMAT_CFG 16-bit, 1 channel, to PCM_DEC 0x4590 and PCM_CNV 0x4591
+ * of INCALL_MUSIC 0xb00000d6, sent after its post-open SET_CFG. Both statuses are logged; neither stops the open.
+ */
+static void q6apm_voice_incall_music_pcm_fmt(struct device *dev, struct q6apm_voice *tx)
+{
+	struct {
+		struct param_id_pcm_output_format_cfg hdr;
+		struct payload_pcm_output_format_cfg fmt;
+		u8 ch_map[1];
+	} __packed pcm = {
+		.hdr = {
+			.data_format = DATA_FORMAT_FIXED_POINT,
+			.fmt_id = MEDIA_FMT_ID_PCM,
+			.payload_size = sizeof(struct payload_pcm_output_format_cfg) + 1,
+		},
+		.fmt = {
+			.bit_width = 16,
+			.alignment = PCM_LSB_ALIGNED,
+			.bits_per_sample = 16,
+			.q_factor = 15,
+			.endianness = PCM_LITTLE_ENDIAN,
+			.interleaved = 1,
+			.reserved = 0,
+			.num_channels = 1,
+		},
+		.ch_map = { 1 },
+	};
+	int ret_dec, ret_cnv;
+
+	ret_dec = q6apm_voice_inband_cfg(dev, tx, "INCALL_MUSIC PCM_DEC fmt", VOICE_INCALL_MUSIC_DEC_IID,
+					 PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &pcm, sizeof(pcm));
+	ret_cnv = q6apm_voice_inband_cfg(dev, tx, "INCALL_MUSIC PCM_CNV fmt", VOICE_INCALL_MUSIC_CNV_IID,
+					 PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &pcm, sizeof(pcm));
+	dev_info(dev, "voice: INCALL_MUSIC 0x4590 PCM_DEC fmt status %d, 0x4591 PCM_CNV fmt status %d\n",
+		 ret_dec, ret_cnv);
 }
 
 /* voice-hpcm 20 (F0935): one GRAPH_PREPARE and one GRAPH_START for TX, plus INCALL_MUSIC in Silent.
