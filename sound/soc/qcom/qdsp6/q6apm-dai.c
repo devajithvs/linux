@@ -249,6 +249,9 @@ static struct {
 	bool incall_open;
 	/* voice-hpcm 60 (F0974): 0xb00000d0 was PREPARE/START-ed, so teardown must stop and close it */
 	bool record_started;
+	/* voice-hpcm 68 (F0982): one flag per stream; a CAPTURE STOP must not stop PLAYBACK WR sends */
+	bool hpcm_play_running;
+	bool hpcm_cap_running;
 	bool hpcm_running;
 	struct q6apm_voice hpcm_map;
 	struct q6apm_dai_rtd *hpcm_play;
@@ -2330,8 +2333,11 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 			voice_shared.hpcm_play = NULL;
 		if (voice_shared.hpcm_cap == prtd)
 			voice_shared.hpcm_cap = NULL;
-		if (voice_shared.users <= 1)
+		if (voice_shared.users <= 1) {
+			voice_shared.hpcm_play_running = false;
+			voice_shared.hpcm_cap_running = false;
 			voice_shared.hpcm_running = false;
+		}
 		spin_unlock_irq(&voice_shared.hpcm_lock);
 	}
 	if (voice_shared.users > 0)
@@ -2560,7 +2566,12 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 		case SNDRV_PCM_TRIGGER_RESUME:
 		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 			spin_lock_irq(&voice_shared.hpcm_lock);
-			voice_shared.hpcm_running = true;
+			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+				voice_shared.hpcm_play_running = true;
+			else
+				voice_shared.hpcm_cap_running = true;
+			voice_shared.hpcm_running = voice_shared.hpcm_play_running ||
+						    voice_shared.hpcm_cap_running;
 			atomic_set(&voice_shared.hpcm_wr_ticks, 0);
 			spin_unlock_irq(&voice_shared.hpcm_lock);
 			/* voice-hpcm 36 (F0953): Silent playback is paced by the 10 ms timer */
@@ -2583,9 +2594,16 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 				q6apm_voice_timer_stop(prtd);
 			spin_lock_irq(&voice_shared.hpcm_lock);
-			voice_shared.hpcm_running = false;
-			voice_shared.hpcm_wr_done = 0;
-			voice_shared.hpcm_rd_done = 0;
+			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+				voice_shared.hpcm_play_running = false;
+			else
+				voice_shared.hpcm_cap_running = false;
+			voice_shared.hpcm_running = voice_shared.hpcm_play_running ||
+						    voice_shared.hpcm_cap_running;
+			if (!voice_shared.hpcm_running) {
+				voice_shared.hpcm_wr_done = 0;
+				voice_shared.hpcm_rd_done = 0;
+			}
 			spin_unlock_irq(&voice_shared.hpcm_lock);
 			return 0;
 		default:
@@ -2683,6 +2701,10 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	 * constraints.  The open takes the mode from the control itself.
 	 */
 	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
+	/* voice-hpcm 68 (F0982): Silent capture waits up to 5 s for the RD ring, not the 100 ms default */
+	if (voice_shared.hpcm_on && prtd->voice &&
+	    substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		substream->wait_time = 5000;
 	/* HPCM Silent: one fixed 10 ms period and the ring's period count per
 	 * stream (WR 4, RD 8); the stock capture minimum (6,144 B) would reject
 	 * 1,920 B.
