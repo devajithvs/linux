@@ -624,7 +624,7 @@ static void q6apm_hpcm_work(struct work_struct *work)
 	 * timer tick submits the next WR slot, paced at 10 ms. */
 	ticks = atomic_xchg(&voice_shared.hpcm_wr_ticks, 0);
 	for (; ticks > 0 && play; ticks--) {
-		q6apm_hpcm_wr_slot(play, voice_shared.hpcm_wr_next, false);
+		q6apm_hpcm_wr_slot(play, voice_shared.hpcm_wr_next, true);
 		voice_shared.hpcm_wr_next = (voice_shared.hpcm_wr_next + 1) %
 					    VOICE_HPCM_WR_PERIODS;
 	}
@@ -1515,8 +1515,7 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 	}
 	prtd->hpcm_pos = 0;
 	/* voice-hpcm 69 (F0983): PLAYBACK primes all WR periods; CAPTURE still primes half the RD ring (F0922). */
-	if (sub->stream != SNDRV_PCM_STREAM_PLAYBACK)
-		periods /= 2;
+	periods /= 2;
 	if (sub->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		voice_shared.hpcm_play = prtd;
 		for (s = 0; s < periods; s++)
@@ -2463,18 +2462,21 @@ static enum hrtimer_restart q6apm_voice_timer(struct hrtimer *timer)
 	if (!atomic_read(&prtd->voice_running))
 		return HRTIMER_NORESTART;
 
+	/* voice-hpcm 77 (F0991): HPCM playback submits one WR slot per tick in the work item,
+	 * which advances the hw pointer and reports the period after the memcpy. */
+	if (voice_shared.hpcm_on && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		atomic_inc(&voice_shared.hpcm_wr_ticks);
+		schedule_work(&voice_shared.hpcm_work);
+		goto rearm;
+	}
+
 	hw_ptr = READ_ONCE(prtd->voice_hw_ptr) + runtime->period_size;
 	if (hw_ptr >= runtime->buffer_size)
 		hw_ptr -= runtime->buffer_size;
 	WRITE_ONCE(prtd->voice_hw_ptr, hw_ptr);
 
-	/* voice-hpcm 36 (F0953): Silent playback submits one WR slot per tick, in the work item */
-	if (voice_shared.hpcm_on && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		atomic_inc(&voice_shared.hpcm_wr_ticks);
-		schedule_work(&voice_shared.hpcm_work);
-	}
-
 	snd_pcm_period_elapsed(prtd->substream);
+rearm:
 	if (!atomic_read(&prtd->voice_running))
 		return HRTIMER_NORESTART;
 
