@@ -539,10 +539,10 @@ static void q6apm_hpcm_rd_send(int slot)
 	dma_addr_t addr = voice_shared.hpcm_map.addr + VOICE_HPCM_RD_OFF +
 			  slot * VOICE_HPCM_RD_PERIOD_BYTES;
 
-	if (!voice_shared.tx.port)
+	if (!voice_shared.rx.port)
 		return;
 	pkt = audioreach_alloc_pkt(sizeof(*cmd), DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
-				   slot, voice_shared.tx.port->id, VOICE_INCALL_RD_IID);
+				   slot, voice_shared.rx.port->id, VOICE_INCALL_RD_IID);
 	if (IS_ERR(pkt))
 		return;
 	cmd = (void *)pkt + GPR_HDR_SIZE;
@@ -559,7 +559,7 @@ static void q6apm_hpcm_rd_send(int slot)
 			 "voice: first RD cmd: mem_map_handle 0x%x buf_addr 0x%08x%08x buf_size %u payload_size %zu\n",
 			 cmd->mem_map_handle, cmd->buf_addr_msw, cmd->buf_addr_lsw,
 			 cmd->buf_size, sizeof(*cmd));
-	gpr_send_port_pkt(voice_shared.tx.port, pkt);
+	gpr_send_port_pkt(voice_shared.rx.port, pkt);
 }
 
 static void q6apm_hpcm_wr_slot(struct q6apm_dai_rtd *prtd, int slot, bool elapsed)
@@ -1059,18 +1059,16 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * VCPM's graph-info stays at the 4-proxy-SG combined open's budget
 	 * (F0873/F0872/F0869).
 	 */
-	/* voice-hpcm 35 (F0952): Silent sends its own non-proxy open without the
-	 * 0x4167:15 -> 0x4448:2 edge, so 0x4597:1 is the only producer of 0x4448:2.
-	 * Off keeps the stock blob.
+	/* voice-hpcm 72 (F0986): the stock non-proxy blob keeps 0x4167:15 -> 0x4448:2, so 0x4448:2 keeps an
+	 * input now that 0x4597:1 feeds 0x4085:2 (offline loopback) instead of 0x4448:2.
 	 */
 	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
-	       voice_shared.hpcm_on ? vg_hpcm_open_nonproxy_spf : vg_open_nonproxy_spf,
-	       voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN);
+	       vg_open_nonproxy_spf, VG_OPEN_NONPROXY_LEN);
 	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
 				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
-				   voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN);
+				   VG_OPEN_NONPROXY_LEN);
 	dev_info(dev, "voice: RX TX non-proxy GRAPH_OPEN %u B status %d\n",
-		 voice_shared.hpcm_on ? VG_HPCM_OPEN_NONPROXY_LEN : VG_OPEN_NONPROXY_LEN, ret);
+		 VG_OPEN_NONPROXY_LEN, ret);
 	if (ret)
 		return ret;
 
