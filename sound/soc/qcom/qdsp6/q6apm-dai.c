@@ -2033,7 +2033,7 @@ static void q6apm_voice_tx_teardown(struct device *dev, struct q6apm_voice *tx)
  */
 static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice *tx)
 {
-	const u32 rd_cfg[2] = { 480, 0 };
+	const u32 rd_cfg[2] = { 0, 0 };
 	int ret;
 
 	BUILD_BUG_ON(VOICE_RECORD_CAL_OFF + VG_RECORD_CAL_LEN > VOICE_MAP_SIZE);
