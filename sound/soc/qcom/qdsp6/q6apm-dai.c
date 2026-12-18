@@ -35,6 +35,8 @@
 #include "voice_hpcm_sh_blob.h"
 #include "voice_incall_record_blob.h"
 #include "voice_record_cal_blob.h"
+#include "voice_combined_callmusic_blob.h"
+#include "voice_callmusic_mix_cal_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -83,6 +85,7 @@
 #define VOICE_TX_VCPM0_OFF	0x2c08
 #define VOICE_CFG_OFF		0x4000
 #define VOICE_TX_CFG_OFF	0x4400
+#define VOICE_CALLMUSIC_CAL_OFF	0x6500	/* voice-callmusic (F1021): MFC 0x458b / mixer 0x458c cal, after the music cal */
 #define VOICE_MUSIC_CAL_OFF	0x6400	/* after the merged Silent combined open at VOICE_GRAPH_OFF (4,512 B, F0964) */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
@@ -201,7 +204,9 @@ struct q6apm_voice_mgmt {
 /* The DSP maps shared memory in 4 KiB units (stock: 32,768 B); an unrounded
  * size is rejected with status 2, so the map is rounded up. */
 #define VOICE_HPCM_MAP_SIZE	ALIGN(VOICE_HPCM_WR_RING_BYTES + VOICE_HPCM_RD_RING_BYTES, 4096)
-enum { VOICE_HPCM_OFF, VOICE_HPCM_SILENT };
+/* voice-callmusic (F1021): CallMusic = the tx41 call path (mic live) with INCALL_MUSIC and WR playback;
+ * it never opens RD or the record graph and is never Silent. */
+enum { VOICE_HPCM_OFF, VOICE_HPCM_SILENT, VOICE_HPCM_CALLMUSIC };
 
 struct q6apm_dai_rtd;
 static void q6apm_hpcm_work(struct work_struct *work);
@@ -244,6 +249,7 @@ static struct {
 	/* Voice HPCM Mode (F0902): latched at the first paired start */
 	int hpcm;
 	bool hpcm_on;
+	bool callmusic;
 	bool incall_open;
 	/* voice-hpcm 68 (F0982): one flag per stream; a CAPTURE STOP must not stop PLAYBACK WR sends */
 	bool hpcm_play_running;
@@ -990,6 +996,7 @@ static int q6apm_voice_post_open_cfg(struct device *dev,
 }
 
 static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *tx);
+static int q6apm_voice_callmusic_mix_cal(struct device *dev, struct q6apm_voice *tx);
 static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice *tx);
 static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
 				  const char *label, u32 iid, u32 pid,
@@ -1030,24 +1037,35 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * blobs still timed out -110; probe the 15-module 2,208 B blob
 	 * restoring 0x4447 only.
 	 */
-	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF,
-	       voice_shared.hpcm_on ? vg_hpcm_open_combined_spf : vg_open_combined_fallback_spf,
-	       voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VG_OPEN_COMBINED_FALLBACK_LEN);
-	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
-				   rx->addr + VOICE_GRAPH_OFF, rx->handle,
-				   voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VOICE_OPEN_COMBINED_FALLBACK_LEN);
-	dev_info(dev, "voice: RX TX combined 17-module GRAPH_OPEN %u B status %d\n",
-		 voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VOICE_OPEN_COMBINED_FALLBACK_LEN, ret);
+	/* voice-callmusic (F1021): CallMusic opens the tx41 combined graph plus INCALL_MUSIC and the mixer */
+	{
+		const u8 *open_blob = voice_shared.callmusic ? vg_open_callmusic_spf :
+				      voice_shared.hpcm_on ? vg_hpcm_open_combined_spf : vg_open_combined_fallback_spf;
+		u32 open_len = voice_shared.callmusic ? VG_OPEN_CALLMUSIC_LEN :
+			       voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VG_OPEN_COMBINED_FALLBACK_LEN;
+
+		memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, open_blob, open_len);
+		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN,
+					   rx->addr + VOICE_GRAPH_OFF, rx->handle, open_len);
+		dev_info(dev, "voice: RX TX combined GRAPH_OPEN %u B status %d\n", open_len, ret);
+	}
 	if (ret)
 		return ret;
 	rx->open = true;
 	tx->open = true;
 
 	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open. */
-	if (voice_shared.hpcm_on) {
+	if (voice_shared.hpcm_on || voice_shared.callmusic) {
 		ret = q6apm_voice_incall_music_cfg(dev, tx);
 		if (ret)
 			return ret;
+	}
+	if (voice_shared.callmusic) {
+		ret = q6apm_voice_callmusic_mix_cal(dev, tx);
+		if (ret)
+			return ret;
+	}
+	if (voice_shared.hpcm_on) {
 		/* voice-hpcm 49 (F0964): INCALL_RECORD 0xb00000d0 is in this open; its cal and RD cfg follow it */
 		ret = q6apm_voice_incall_record_cfg(dev, tx);
 		if (ret)
@@ -1180,8 +1198,8 @@ static int q6apm_voice_shared_open(struct device *dev, struct q6apm *apm,
 	ret = q6apm_voice_map_port_start(dev, apm, pdata, map);
 	if (ret)
 		return ret;
-	/* HPCM (1e): the RD endpoint's GRAPH_START needs the ring mapped. */
-	if (voice_shared.hpcm_on) {
+	/* HPCM (1e): the RD endpoint's GRAPH_START needs the ring mapped; CallMusic maps it for WR. */
+	if (voice_shared.hpcm_on || voice_shared.callmusic) {
 		ret = q6apm_voice_hpcm_map(dev, pdata);
 		if (ret) {
 			/* the map port would leak and starve later opens (-28) */
@@ -1496,6 +1514,14 @@ static void q6apm_voice_hpcm_unmap(struct device *dev)
 	m->buf = NULL;
 	m->handle = 0;
 	m->addr = 0;
+}
+
+/* voice-callmusic (F1021): WR playback runs in Silent (both streams) and in CallMusic (playback only);
+ * capture and RD stay Silent-only. */
+static bool q6apm_hpcm_wr_path(struct snd_pcm_substream *sub)
+{
+	return voice_shared.hpcm_on ||
+	       (voice_shared.callmusic && sub->stream == SNDRV_PCM_STREAM_PLAYBACK);
 }
 
 static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
@@ -1975,6 +2001,22 @@ static int q6apm_voice_incall_music_cfg(struct device *dev, struct q6apm_voice *
 	return ret;
 }
 
+/* voice-callmusic (F1021): the MFC 0x458b / mixer 0x458c calibration (cal-subset of the phone ACDB, F1020),
+ * sent after the open like the music cal. */
+static int q6apm_voice_callmusic_mix_cal(struct device *dev, struct q6apm_voice *tx)
+{
+	int ret;
+
+	BUILD_BUG_ON(VOICE_CALLMUSIC_CAL_OFF + VG_CALLMUSIC_MIX_CAL_LEN > VOICE_MAP_SIZE);
+	memcpy((u8 *)tx->buf + VOICE_CALLMUSIC_CAL_OFF, vg_callmusic_mix_cal_spf, VG_CALLMUSIC_MIX_CAL_LEN);
+	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG,
+				   tx->addr + VOICE_CALLMUSIC_CAL_OFF, tx->handle,
+				   VG_CALLMUSIC_MIX_CAL_LEN);
+	dev_info(dev, "voice: CallMusic 0x458b/0x458c post-open SET_CFG %u B status %d\n",
+		 VG_CALLMUSIC_MIX_CAL_LEN, ret);
+	return ret;
+}
+
 /* voice-hpcm 20 (F0935): one GRAPH_PREPARE and one GRAPH_START for TX, plus INCALL_MUSIC in Silent.
  * The WR format is set between them, as before.
  */
@@ -2095,6 +2137,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		return -EINVAL;
 
 	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
+	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC;
 
 	/* Stock opens the shared 3-SG graph (b000016a,b000002d,b000002e)
 	 * first so its modules 0x4612/0x4614 exist as connection endpoints
@@ -2167,13 +2210,13 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 
 	/* voice-hpcm 20 (F0935): TX and INCALL_MUSIC in one GRAPH_PREPARE and one GRAPH_START */
-	ret = q6apm_voice_tx_prepare_start(dev, tx, voice_shared.hpcm_on);
+	ret = q6apm_voice_tx_prepare_start(dev, tx, voice_shared.hpcm_on || voice_shared.callmusic);
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
 	/* HPCM (1n), stock order: the first stream's slots are queued after
 	 * both graphs have started, never before TX GRAPH_START */
-	if (voice_shared.hpcm_on) {
+	if (q6apm_hpcm_wr_path(prtd->substream)) {
 		ret = q6apm_hpcm_prime(dev, prtd);
 		if (ret)
 			goto err;
@@ -2232,7 +2275,7 @@ static int q6apm_voice_start(struct snd_soc_component *component,
 			goto out;
 	}
 	/* the first stream primed inside the paired start (before TX START) */
-	if (voice_shared.users && voice_shared.hpcm_on) {
+	if (voice_shared.users && q6apm_hpcm_wr_path(prtd->substream)) {
 		ret = q6apm_hpcm_prime(dev, prtd);
 		if (ret)
 			goto out;
@@ -2258,7 +2301,7 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 		return;
 	}
 	prtd->voice_prepared = false;
-	if (voice_shared.hpcm_on) {
+	if (q6apm_hpcm_wr_path(prtd->substream)) {
 		cancel_work_sync(&voice_shared.hpcm_work);
 		spin_lock_irq(&voice_shared.hpcm_lock);
 		if (voice_shared.hpcm_play == prtd)
@@ -2464,7 +2507,7 @@ static enum hrtimer_restart q6apm_voice_timer(struct hrtimer *timer)
 
 	/* voice-hpcm 77 (F0991): HPCM playback submits one WR slot per tick in the work item,
 	 * which advances the hw pointer and reports the period after the memcpy. */
-	if (voice_shared.hpcm_on && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+	if (q6apm_hpcm_wr_path(prtd->substream) && prtd->substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		atomic_inc(&voice_shared.hpcm_wr_ticks);
 		schedule_work(&voice_shared.hpcm_work);
 		goto rearm;
@@ -2493,7 +2536,7 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	int ret = 0;
 
-	if (prtd->voice && voice_shared.hpcm_on) {
+	if (prtd->voice && q6apm_hpcm_wr_path(substream)) {
 		dev_info(component->dev, "voice: HPCM trigger cmd %d stream %d\n",
 			 cmd, substream->stream);
 		switch (cmd) {
@@ -2636,6 +2679,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	 * constraints.  The open takes the mode from the control itself.
 	 */
 	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
+	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC;
 	/* voice-hpcm 68 (F0982): Silent capture waits up to 5 s for the RD ring, not the 100 ms default */
 	if (voice_shared.hpcm_on && prtd->voice &&
 	    substream->stream == SNDRV_PCM_STREAM_CAPTURE)
@@ -2644,7 +2688,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	 * stream (WR 4, RD 8); the stock capture minimum (6,144 B) would reject
 	 * 1,920 B.
 	 */
-	if (voice_shared.hpcm_on) {
+	if (q6apm_hpcm_wr_path(substream)) {
 		u32 pb = q6apm_hpcm_period_bytes(substream->stream);
 		u32 pn = q6apm_hpcm_periods(substream->stream);
 
@@ -3313,7 +3357,7 @@ static struct snd_soc_dai_driver q6apm_voice_dais[] = {
 	},
 };
 
-static const char * const q6apm_voice_hpcm_texts[] = { "Off", "Silent" };
+static const char * const q6apm_voice_hpcm_texts[] = { "Off", "Silent", "CallMusic" };
 static SOC_ENUM_SINGLE_EXT_DECL(q6apm_voice_hpcm_enum, q6apm_voice_hpcm_texts);
 
 static int q6apm_voice_hpcm_get(struct snd_kcontrol *kcontrol,
@@ -3330,7 +3374,7 @@ static int q6apm_voice_hpcm_put(struct snd_kcontrol *kcontrol,
 	int val = ucontrol->value.enumerated.item[0];
 	int ret = 0;
 
-	if (val < VOICE_HPCM_OFF || val > VOICE_HPCM_SILENT)
+	if (val < VOICE_HPCM_OFF || val > VOICE_HPCM_CALLMUSIC)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
