@@ -2137,8 +2137,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	 * 1,048 B 0xb0000040, TX 3,824 B 0xb000003f + 19,368 B
 	 * 0xb00000b1); 0xb0000041's 968 B table is skipped (F0872).
 	 */
-	ret = q6apm_voice_register_vcpm(dev, rx, false, voice_rx_paired_sg,
-					ARRAY_SIZE(voice_rx_paired_sg));
+	ret = q6apm_voice_register_vcpm(dev, rx, false, q6apm_voice_rx_sgs(),
+					q6apm_voice_rx_nsg());
 	if (ret)
 		goto err;
 	ret = q6apm_voice_register_vcpm(dev, tx, true, voice_tx_paired_sg,
