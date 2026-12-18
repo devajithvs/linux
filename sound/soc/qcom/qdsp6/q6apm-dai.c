@@ -193,7 +193,7 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_GRAPH_ID	23
 #define VOICE_HPCM_PERIODS	8
 #define VOICE_HPCM_WR_PERIODS	4
-#define VOICE_HPCM_WR_PERIOD_BYTES	1920
+#define VOICE_HPCM_WR_PERIOD_BYTES	3840
 #define VOICE_HPCM_RD_PERIOD_BYTES	960
 #define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
@@ -1456,8 +1456,8 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	struct hpcm_wr_fmt {
 		struct media_format hdr;
 		struct payload_media_fmt_pcm pcm;
-		u8 map[1];
-		u8 pad[3];	/* GPR packets are 4-byte aligned (1h) */
+		u8 map[2];
+		u8 pad[2];	/* GPR packets are 4-byte aligned (1h) */
 	} __packed;
 	struct hpcm_wr_fmt *fmt;
 	struct gpr_pkt *pkt __free(kfree);
@@ -1478,13 +1478,14 @@ static int q6apm_voice_hpcm_wr_fmt(struct device *dev, struct q6apm_voice *vg)
 	fmt->pcm.bits_per_sample = 32;
 	fmt->pcm.q_factor = 31;
 	fmt->pcm.endianness = PCM_LITTLE_ENDIAN;
-	fmt->pcm.num_channels = 1;
+	fmt->pcm.num_channels = 2;
 	fmt->map[0] = 1;	/* PCM_CHANNEL_L */
+	fmt->map[1] = 2;	/* PCM_CHANNEL_R */
 	/* voice-hpcm 6 (F0916): sent without a wait; its ack does not use the result slot
 	 * (q6apm_voice_callback() skips it), so no command's waiter can be satisfied by it.
 	 */
 	ret = gpr_send_port_pkt(vg->port, pkt);
-	dev_info(dev, "voice: HPCM WR media format 48k S32 1ch to %#x status %d\n",
+	dev_info(dev, "voice: HPCM WR media format 48k S32 2ch to %#x status %d\n",
 		 VOICE_INCALL_WR_IID, ret);
 	/* gpr_send_port_pkt returns the packet size on success; only a negative value is a failure. */
 	return ret < 0 ? ret : 0;
