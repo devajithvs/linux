@@ -2000,7 +2000,8 @@ static void q6apm_voice_tx_teardown(struct device *dev, struct q6apm_voice *tx)
 }
 
 /* voice-hpcm 49 (F0964): INCALL_RECORD 0xb00000d0 is a sub-graph of the Silent combined open, so it needs only its
- * post-open SET_CFG (18-record cal, voice_record_cal_blob.h, 496 B) and PARAM_ID_RD_SH_MEM_CFG {480, 0} on 0x455d.
+ * post-open SET_CFG (14-record cal, voice_record_cal_blob.h, 376 B; F0969 dropped 0x4081 and 0x429a) and
+ * PARAM_ID_RD_SH_MEM_CFG {480, 0} on 0x455d.
  * Its PREPARE, START, STOP and CLOSE are in the TX group (voice_tx_music_sg).
  */
 static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice *tx)
