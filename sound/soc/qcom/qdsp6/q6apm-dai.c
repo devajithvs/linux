@@ -49,6 +49,7 @@
 #include "voice_callmusic_chainrx_bisect_blob.h"
 #include "voice_callmusic_chainrx_v10_11_blob.h"
 #include "voice_callmusic_chainrx_v13_blob.h"
+#include "voice_callmusic_chainrx_v18_19_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -1134,6 +1135,9 @@ static const u8 *chainrx_variant_blob(int v, u32 *len)
 	/* callrec-dl-16 (F1115): variants 16 and 17 use the V14 combined open; only their record differs */
 	case 16:
 	case 17: *len = VG_CHAINRX_V13_LEN; return vg_chainrx_v13_spf;
+	/* callrec-dl-18 (F1118): V18 = V13 + sub-graph 0xb0000041 (0x41b7, 0x41b8); V19 = V18 + 0x4561 in b41 (stock) */
+	case 18: *len = VG_CHAINRX_V18_LEN; return vg_chainrx_v18_spf;
+	case 19: *len = VG_CHAINRX_V19_LEN; return vg_chainrx_v19_spf;
 	case 15: *len = VG_CHAINRX_V10_LEN; return vg_chainrx_v10_spf;
 	default: *len = VG_CALLMUSIC_CHAINRX_LEN; return vg_callmusic_chainrx_spf;
 	}
@@ -1157,6 +1161,8 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V4_LEN > VOICE_CALLMUSIC_CAL_OFF);
 	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V10_LEN > VOICE_CALLMUSIC_CAL_OFF);
 	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V11_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V18_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V19_LEN > VOICE_CALLMUSIC_CAL_OFF);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -2419,12 +2425,16 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	const u32 rd_cfg[2] = { 0, 0 };
 	/* callrec-dl-12 (F1108): variants 14 and 15 open the 992 B record (0x4654 back); 13 keeps the 944 B record */
 	const bool rec992 = voice_shared.chainrx_variant == 14 || voice_shared.chainrx_variant == 15 ||
-			    voice_shared.chainrx_variant == 16 || voice_shared.chainrx_variant == 17;
-	/* callrec-dl-16 (F1115): variant 16 = 992 B record + both stock cross-graph edges; 17 = + downlink edge only */
-	const u8 *rec_open = voice_shared.chainrx_variant == 16 ? vg_callrec_v16_rec_spf :
+			    voice_shared.chainrx_variant == 16 || voice_shared.chainrx_variant == 17 ||
+			    voice_shared.chainrx_variant == 18 || voice_shared.chainrx_variant == 19;
+	/* callrec-dl-16 (F1115): variant 16 = 992 B record + both stock cross-graph edges; 17 = + downlink edge only.
+	 * callrec-dl-18 (F1118): variants 18 and 19 use the variant 16 record. */
+	const bool rec16 = voice_shared.chainrx_variant == 16 || voice_shared.chainrx_variant == 18 ||
+			   voice_shared.chainrx_variant == 19;
+	const u8 *rec_open = rec16 ? vg_callrec_v16_rec_spf :
 			     voice_shared.chainrx_variant == 17 ? vg_callrec_v17_rec_spf :
 			     rec992 ? vg_incall_record_open_spf : vg_callrec_record_open_spf;
-	const u32 rec_open_len = voice_shared.chainrx_variant == 16 ? VG_CALLREC_V16_REC_LEN :
+	const u32 rec_open_len = rec16 ? VG_CALLREC_V16_REC_LEN :
 				 voice_shared.chainrx_variant == 17 ? VG_CALLREC_V17_REC_LEN :
 				 rec992 ? VG_INCALL_RECORD_OPEN_LEN : VG_CALLREC_RECORD_OPEN_LEN;
 	int ret;
@@ -2483,14 +2493,31 @@ static void q6apm_voice_callrec_down(struct device *dev, struct q6apm_voice *tx)
 	voice_shared.record_open = false;
 }
 
+/* callrec-dl-18 (F1118): CallMusicChainRec variants 18 and 19 open 0xb0000041 in the combined open (the stock RX
+ * member, 0x41b7 and 0x41b8; 19 also 0x4561), so the RX group starts, stops and closes it with the other RX SGs.
+ * Its 968 B VCPM table is not in vg_vcpm_sg and is not registered (F0872). */
+static const u32 voice_rx_callrec18_sg[] = {
+	0xb0000045, 0xb0000044, 0xb0000040, 0xb0000041,
+};
+
+static bool q6apm_voice_rx_b41(void)
+{
+	return voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAINREC &&
+	       (voice_shared.chainrx_variant == 18 || voice_shared.chainrx_variant == 19);
+}
+
 /* voice-hpcm 49 (F0964): Silent's RX group includes 0xb0000041; Off keeps the stock three SGs. */
 static const u32 *q6apm_voice_rx_sgs(void)
 {
+	if (q6apm_voice_rx_b41())
+		return voice_rx_callrec18_sg;
 	return voice_shared.hpcm_on ? voice_rx_hpcm_sg : voice_rx_paired_sg;
 }
 
 static int q6apm_voice_rx_nsg(void)
 {
+	if (q6apm_voice_rx_b41())
+		return ARRAY_SIZE(voice_rx_callrec18_sg);
 	return voice_shared.hpcm_on ? ARRAY_SIZE(voice_rx_hpcm_sg) : ARRAY_SIZE(voice_rx_paired_sg);
 }
 
@@ -2600,7 +2627,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 	/* voice-callmusic-port-3 (F1057): CallMusic's INCALL_MUSIC is its own graph after the TX START */
 	/* callrec-dl-12 (F1108): variants 12..15 are record-only: no INCALL_MUSIC open, prepare or start */
 	/* callrec-dl-16 (F1115): variants 16 and 17 are record-only too */
-	if (voice_shared.callmusic && !(voice_shared.chainrx_variant >= 12 && voice_shared.chainrx_variant <= 17)) {
+	if (voice_shared.callmusic && !(voice_shared.chainrx_variant >= 12 && voice_shared.chainrx_variant <= 19)) {
 		ret = q6apm_voice_callmusic_music_start(dev, tx);
 		if (ret)
 			goto err;
@@ -3859,8 +3886,8 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 	long val = ucontrol->value.integer.value[0];
 	int ret = 0;
 
-	/* callrec-dl-16 (F1115): the range is 0..17 (the control's max) */
-	if (val < 0 || val > 17)
+	/* callrec-dl-18 (F1118): the range is 0..19 (the control's max) */
+	if (val < 0 || val > 19)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
@@ -3876,7 +3903,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new q6apm_voice_hpcm_controls[] = {
 	SOC_ENUM_EXT("Voice HPCM Mode", q6apm_voice_hpcm_enum,
 		     q6apm_voice_hpcm_get, q6apm_voice_hpcm_put),
-	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 17, 0,
+	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 19, 0,
 		       q6apm_voice_chainrx_variant_get, q6apm_voice_chainrx_variant_put),
 };
 
