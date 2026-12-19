@@ -47,6 +47,7 @@
 #include "voice_callmusic_chainrx_var_blob.h"
 #include "voice_callmusic_chainrx_bisect_blob.h"
 #include "voice_callmusic_chainrx_v10_11_blob.h"
+#include "voice_callmusic_chainrx_v13_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -1095,6 +1096,10 @@ static const u8 *chainrx_variant_blob(int v, u32 *len)
 	case 10:
 	case 12: *len = VG_CHAINRX_V10_LEN; return vg_chainrx_v10_spf;
 	case 11: *len = VG_CHAINRX_V11_LEN; return vg_chainrx_v11_spf;
+	/* callrec-dl-12 (F1108): V13 = V10 + dangling 0x4560:3->0x429a:2; V14 uses V13; V15 uses V10 */
+	case 13:
+	case 14: *len = VG_CHAINRX_V13_LEN; return vg_chainrx_v13_spf;
+	case 15: *len = VG_CHAINRX_V10_LEN; return vg_chainrx_v10_spf;
 	default: *len = VG_CALLMUSIC_CHAINRX_LEN; return vg_callmusic_chainrx_spf;
 	}
 }
@@ -2354,19 +2359,29 @@ static const u8 vg_callrec_pcm_enc_cfg[29] = {
 	0x00, 0x00, 0xff, 0xff, 0x03,
 };
 
+/* callrec-dl-12 (F1108): the 0x4654 config of the 992 B record (variants 14, 15): stock's 18 B row (F1107,
+ * inband-c3b-music.tsv row 2, pid 0x080010d0), sent after the RD cfg and before PREPARE. */
+static const u8 vg_callrec_4654_cfg[18] = {
+	0x80, 0xbb, 0x00, 0x00, 0x10, 0x00, 0x0f, 0x00, 0x01, 0x00,
+	0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00,
+};
+
 static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 {
 	const u32 rd_cfg[2] = { 0, 0 };
+	/* callrec-dl-12 (F1108): variants 14 and 15 open the 992 B record (0x4654 back); 13 keeps the 944 B record */
+	const bool rec992 = voice_shared.chainrx_variant == 14 || voice_shared.chainrx_variant == 15;
+	const u8 *rec_open = rec992 ? vg_incall_record_open_spf : vg_callrec_record_open_spf;
+	const u32 rec_open_len = rec992 ? VG_INCALL_RECORD_OPEN_LEN : VG_CALLREC_RECORD_OPEN_LEN;
 	int ret;
 
-	BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_CALLREC_RECORD_OPEN_LEN > VOICE_MAP_SIZE);
-	memcpy((u8 *)tx->buf + VOICE_CALLREC_OPEN_OFF, vg_callrec_record_open_spf,
-	       VG_CALLREC_RECORD_OPEN_LEN);
+	BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_INCALL_RECORD_OPEN_LEN > VOICE_MAP_SIZE);
+	memcpy((u8 *)tx->buf + VOICE_CALLREC_OPEN_OFF, rec_open, rec_open_len);
 	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
 				   tx->addr + VOICE_CALLREC_OPEN_OFF, tx->handle,
-				   VG_CALLREC_RECORD_OPEN_LEN);
-	dev_info(dev, "voice: CallRecord INCALL_RECORD 0xb00000d0 GRAPH_OPEN %u B status %d\n",
-		 VG_CALLREC_RECORD_OPEN_LEN, ret);
+				   rec_open_len);
+	dev_info(dev, "voice: CallRecord INCALL_RECORD 0xb00000d0 GRAPH_OPEN %u B status %d (variant %d)\n",
+		 rec_open_len, ret, voice_shared.chainrx_variant);
 	if (ret)
 		return ret;
 	voice_shared.record_open = true;
@@ -2386,6 +2401,12 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 				     PARAM_ID_RD_SH_MEM_CFG, rd_cfg, sizeof(rd_cfg));
 	if (ret)
 		return ret;
+	if (rec992) {
+		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
+					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
+		if (ret)
+			return ret;
+	}
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_callrec_record_sg,
 			      ARRAY_SIZE(voice_callrec_record_sg),
 			      "CallRecord INCALL_RECORD GRAPH_PREPARE");
@@ -2523,7 +2544,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
 	/* voice-callmusic-port-3 (F1057): CallMusic's INCALL_MUSIC is its own graph after the TX START */
-	if (voice_shared.callmusic && voice_shared.chainrx_variant != 12) {
+	/* callrec-dl-12 (F1108): variants 12..15 are record-only: no INCALL_MUSIC open, prepare or start */
+	if (voice_shared.callmusic && !(voice_shared.chainrx_variant >= 12 && voice_shared.chainrx_variant <= 15)) {
 		ret = q6apm_voice_callmusic_music_start(dev, tx);
 		if (ret)
 			goto err;
@@ -3782,7 +3804,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 	long val = ucontrol->value.integer.value[0];
 	int ret = 0;
 
-	if (val < 0 || val > 12)
+	if (val < 0 || val > 15)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
@@ -3798,7 +3820,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new q6apm_voice_hpcm_controls[] = {
 	SOC_ENUM_EXT("Voice HPCM Mode", q6apm_voice_hpcm_enum,
 		     q6apm_voice_hpcm_get, q6apm_voice_hpcm_put),
-	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 12, 0,
+	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 15, 0,
 		       q6apm_voice_chainrx_variant_get, q6apm_voice_chainrx_variant_put),
 };
 
