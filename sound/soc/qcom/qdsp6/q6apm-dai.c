@@ -534,6 +534,35 @@ static atomic_t hpcm_stop_dump = ATOMIC_INIT(0);
 /* voice-hpcm 71 (F0985): RD send and RD DONE events are logged for the first 32 */
 #define HPCM_RD_LOG_FIRST 32
 
+/* callrec-dl-15 (F1113) debug switch. 1 (default in this test image; /sys/module/q6apm_dai/parameters/hpcm_rd_dbg):
+ * the capture prime fills the RD ring and the ALSA capture ring with 0x5a before the first RD send, and every RD DONE
+ * logs the first 8 bytes and the non-zero byte count of its 960 B slot as the driver reads it, before the copy.
+ * 0: the stock path (no fill, no per-slot log). */
+static bool hpcm_rd_dbg = true;
+module_param(hpcm_rd_dbg, bool, 0644);
+MODULE_PARM_DESC(hpcm_rd_dbg, "callrec-dl-15: fill the RD rings with 0x5a and log each RD slot as read");
+static atomic_t hpcm_rd_dbg_cls[3];	/* 0 all 0x5a (not written), 1 all zero, 2 other data */
+
+static void q6apm_hpcm_rd_dbg_log(int slot, const u8 *src)
+{
+	u32 i, nz = 0;
+	bool pat = true;
+	int cls;
+
+	for (i = 0; i < VOICE_HPCM_RD_PERIOD_BYTES; i++) {
+		if (src[i])
+			nz++;
+		if (src[i] != 0x5a)
+			pat = false;
+	}
+	cls = pat ? 0 : (nz ? 2 : 1);
+	atomic_inc(&hpcm_rd_dbg_cls[cls]);
+	dev_info(voice_shared.hpcm_map.dev,
+		 "callrec-dl-15 RD read slot %d first8 %02x%02x%02x%02x%02x%02x%02x%02x nonzero %u/%u class %s\n",
+		 slot, src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+		 nz, VOICE_HPCM_RD_PERIOD_BYTES, cls == 0 ? "pattern" : (cls == 1 ? "zero" : "data"));
+}
+
 static void q6apm_hpcm_wr_send(int slot)
 {
 	struct apm_data_cmd_wr_sh_mem_ep_data_buffer_v2 *cmd;
@@ -629,6 +658,8 @@ static void q6apm_hpcm_rd_slot(struct q6apm_dai_rtd *prtd, int slot, u32 size)
 
 	if (size > VOICE_HPCM_RD_PERIOD_BYTES)
 		size = VOICE_HPCM_RD_PERIOD_BYTES;
+	if (hpcm_rd_dbg)
+		q6apm_hpcm_rd_dbg_log(slot, src);
 	memcpy(dst, src, size);
 	memset(dst + size, 0, VOICE_HPCM_RD_PERIOD_BYTES - size);
 	prtd->hpcm_pos = (pos + VOICE_HPCM_RD_PERIOD_BYTES) % bytes;
@@ -1632,6 +1663,10 @@ static void q6apm_voice_hpcm_unmap(struct device *dev)
 	dev_info(dev, "voice: HPCM ring unmap status %d (sends WR %d RD %d, DONE WR %d RD %d)\n",
 		 ret, atomic_read(&hpcm_cnt[0]), atomic_read(&hpcm_cnt[1]),
 		 atomic_read(&hpcm_cnt[2]), atomic_read(&hpcm_cnt[3]));
+	if (hpcm_rd_dbg)
+		dev_info(dev, "callrec-dl-15 RD read totals: pattern %d zero %d data %d\n",
+			 atomic_read(&hpcm_rd_dbg_cls[0]), atomic_read(&hpcm_rd_dbg_cls[1]),
+			 atomic_read(&hpcm_rd_dbg_cls[2]));
 	dma_free_coherent(dev, VOICE_HPCM_MAP_SIZE, m->buf, m->phys);
 	m->buf = NULL;
 	m->handle = 0;
@@ -1673,6 +1708,15 @@ static int q6apm_hpcm_prime(struct device *dev, struct q6apm_dai_rtd *prtd)
 		voice_shared.hpcm_wr_next = periods % VOICE_HPCM_WR_PERIODS;
 	} else {
 		voice_shared.hpcm_cap = prtd;
+		/* callrec-dl-15 (F1113): the pattern is in place before the first RD send (and before START) */
+		if (hpcm_rd_dbg) {
+			memset(voice_shared.hpcm_map.buf + VOICE_HPCM_RD_OFF, 0x5a, VOICE_HPCM_RD_RING_BYTES);
+			memset(sub->runtime->dma_area, 0x5a, snd_pcm_lib_buffer_bytes(sub));
+			for (s = 0; s < ARRAY_SIZE(hpcm_rd_dbg_cls); s++)
+				atomic_set(&hpcm_rd_dbg_cls[s], 0);
+			dev_info(dev, "callrec-dl-15 RD pattern: RD ring %u B and ALSA capture ring %zu B filled 0x5a\n",
+				 VOICE_HPCM_RD_RING_BYTES, snd_pcm_lib_buffer_bytes(sub));
+		}
 		for (s = 0; s < periods; s++)
 			q6apm_hpcm_rd_send(s);
 	}
