@@ -44,6 +44,7 @@
 #include "voice_stockpair2_tx_blob.h"
 #include "voice_callmusic_chain_blob.h"
 #include "voice_callmusic_chainrx_blob.h"
+#include "voice_callmusic_chainrx_var_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -267,6 +268,8 @@ static struct {
 	struct q6apm_voice map;
 	/* Voice HPCM Mode (F0902): latched at the first paired start */
 	int hpcm;
+	/* callrec-dl-5 (F1098): CallMusicChainRec RX variant (mixer "Callrec Variant"); 0 = the F1094 blob */
+	int chainrx_variant;
 	bool hpcm_on;
 	bool callmusic;
 	bool callrec;
@@ -1073,6 +1076,18 @@ static int q6apm_voice_stockpair_open(struct device *dev, struct q6apm_voice *rx
 	return q6apm_voice_post_open_cfg(dev, tx, true);
 }
 
+/* callrec-dl-5 (F1098): the CallMusicChainRec RX blob of the selected variant; 0 is the F1094 blob */
+static const u8 *chainrx_variant_blob(int v, u32 *len)
+{
+	switch (v) {
+	case 1: *len = VG_CHAINRX_V1_LEN; return vg_chainrx_v1_spf;
+	case 2: *len = VG_CHAINRX_V2_LEN; return vg_chainrx_v2_spf;
+	case 3: *len = VG_CHAINRX_V3_LEN; return vg_chainrx_v3_spf;
+	case 4: *len = VG_CHAINRX_V4_LEN; return vg_chainrx_v4_spf;
+	default: *len = VG_CALLMUSIC_CHAINRX_LEN; return vg_callmusic_chainrx_spf;
+	}
+}
+
 static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *rx,
@@ -1085,6 +1100,10 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	BUILD_BUG_ON(VOICE_OPEN_COMBINED_FALLBACK_LEN != 2224);
 	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CALLMUSIC_CHAIN_LEN > VOICE_CALLMUSIC_CAL_OFF);
 	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CALLMUSIC_CHAINRX_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V1_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V2_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V3_LEN > VOICE_CALLMUSIC_CAL_OFF);
+	BUILD_BUG_ON(VOICE_GRAPH_OFF + VG_CHAINRX_V4_LEN > VOICE_CALLMUSIC_CAL_OFF);
 	ret = q6apm_voice_setup_graph(dev, apm, pdata, rx,
 				      VOICE_DAI_ID_PLAYBACK, false, sh);
 	if (ret)
@@ -1117,11 +1136,13 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	/* voice-callmusic-port-3 (F1057): CallMusic opens the 2,320 B voice base (MFC 0x458b, no INCALL_MUSIC);
 	 * INCALL_MUSIC is its own GRAPH_OPEN after the TX START (q6apm_voice_callmusic_music_start). */
 	{
-		const u8 *open_blob = voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAINREC ? vg_callmusic_chainrx_spf :
+		u32 rec_len = 0;
+		const u8 *rec_blob = chainrx_variant_blob(voice_shared.chainrx_variant, &rec_len);
+		const u8 *open_blob = voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAINREC ? rec_blob :
 				      voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAIN ? vg_callmusic_chain_spf :
 				      voice_shared.callmusic ? vg_callmusic_base_spf :
 				      voice_shared.hpcm_on ? vg_hpcm_open_combined_spf : vg_open_combined_fallback_spf;
-		u32 open_len = voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAINREC ? VG_CALLMUSIC_CHAINRX_LEN :
+		u32 open_len = voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAINREC ? rec_len :
 			       voice_shared.hpcm == VOICE_HPCM_CALLMUSICCHAIN ? VG_CALLMUSIC_CHAIN_LEN :
 			       voice_shared.callmusic ? VG_CALLMUSIC_BASE_LEN :
 			       voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VG_OPEN_COMBINED_FALLBACK_LEN;
@@ -3734,9 +3755,38 @@ static int q6apm_voice_hpcm_put(struct snd_kcontrol *kcontrol,
 	return ret;
 }
 
+/* callrec-dl-5 (F1098): "Callrec Variant" 0..4 selects the CallMusicChainRec RX blob; refused during a voice stream */
+static int q6apm_voice_chainrx_variant_get(struct snd_kcontrol *kcontrol,
+					   struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = READ_ONCE(voice_shared.chainrx_variant);
+	return 0;
+}
+
+static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
+					   struct snd_ctl_elem_value *ucontrol)
+{
+	long val = ucontrol->value.integer.value[0];
+	int ret = 0;
+
+	if (val < 0 || val > 4)
+		return -EINVAL;
+	mutex_lock(&voice_shared.lock);
+	if (voice_shared.users) {
+		ret = -EBUSY;
+	} else if (voice_shared.chainrx_variant != val) {
+		voice_shared.chainrx_variant = val;
+		ret = 1;
+	}
+	mutex_unlock(&voice_shared.lock);
+	return ret;
+}
+
 static const struct snd_kcontrol_new q6apm_voice_hpcm_controls[] = {
 	SOC_ENUM_EXT("Voice HPCM Mode", q6apm_voice_hpcm_enum,
 		     q6apm_voice_hpcm_get, q6apm_voice_hpcm_put),
+	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 4, 0,
+		       q6apm_voice_chainrx_variant_get, q6apm_voice_chainrx_variant_put),
 };
 
 static const struct snd_soc_component_driver q6apm_fe_dai_component = {
