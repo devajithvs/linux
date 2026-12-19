@@ -36,6 +36,7 @@
 #include "voice_incall_record_blob.h"
 #include "voice_callrec_record_blob.h"
 #include "voice_callrec_v16_blob.h"
+#include "voice_callrec_stock_cal_blob.h"
 #include "voice_record_cal_blob.h"
 #include "voice_callmusic_base_blob.h"
 #include "voice_callmusic_music_blob.h"
@@ -130,6 +131,11 @@
 #define VOICE_INCALL_MUSIC_DEC_IID	0x4590	/* PCM_DEC in INCALL_MUSIC 0xb00000d6 (voice-hpcm 66) */
 #define VOICE_INCALL_MUSIC_CNV_IID	0x4591	/* PCM_CNV in INCALL_MUSIC 0xb00000d6 (voice-hpcm 66) */
 #define VOICE_CALLREC_OPEN_OFF	0x7400	/* voice-callrec (F1066): separate INCALL_RECORD GRAPH_OPEN, after the music open */
+/* callrec-dl-18 step 3 (F1144): stock's record out-of-band SET_CFGs, variant 19 only (record map, after the V16 open) */
+#define VOICE_CALLREC_CAL496_OFF	0x7800	/* 496 B, after GRAPH_OPEN and before 0x4086 */
+#define VOICE_CALLREC_CFG80_OFF	0x7a00	/* 80 B, after the 0x4654 cfg */
+/* callrec-dl-18 step 3 (F1144): stock's 656 B RX out-of-band SET_CFG, variant 19, on the RX map after the combined open */
+#define VOICE_RX_CAL656_OFF	0x7000
 #define VOICE_RECORD_CAL_OFF	0x6a00	/* INCALL_RECORD SET_CFG on tx, after the combined open (F0964) */
 #define VOICE_SHARED_GRAPH_ID	22
 #define VOICE_SH_CFG_OFF	0x1800
@@ -1215,6 +1221,17 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		return ret;
 	rx->open = true;
 	tx->open = true;
+
+	/* callrec-dl-18 step 3 (F1144): stock's 656 B RX OOB SET_CFG, after the first RX open (variant 19) */
+	if (voice_shared.callrec && voice_shared.chainrx_variant == 19) {
+		BUILD_BUG_ON(VOICE_RX_CAL656_OFF + VG_RX_CAL656_LEN > VOICE_MAP_SIZE);
+		memcpy((u8 *)rx->buf + VOICE_RX_CAL656_OFF, vg_rx_cal656_spf, VG_RX_CAL656_LEN);
+		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_SET_CFG, rx->addr + VOICE_RX_CAL656_OFF,
+					   rx->handle, VG_RX_CAL656_LEN);
+		dev_info(dev, "voice: RX OOB SET_CFG %u B (stock 656 B) status %d\n", VG_RX_CAL656_LEN, ret);
+		if (ret)
+			return ret;
+	}
 
 	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open (CallMusic opens it later). */
 	if (voice_shared.hpcm_on) {
@@ -2449,6 +2466,19 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	if (ret)
 		return ret;
 	voice_shared.record_open = true;
+	/* callrec-dl-18 step 3 (F1144): stock's 496 B record OOB SET_CFG, after GRAPH_OPEN and before 0x4086 (variant 19) */
+	if (voice_shared.chainrx_variant == 19) {
+		BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_CALLREC_V16_REC_LEN > VOICE_CALLREC_CAL496_OFF);
+		BUILD_BUG_ON(VOICE_CALLREC_CAL496_OFF + VG_CALLREC_CAL496_LEN > VOICE_CALLREC_CFG80_OFF);
+		BUILD_BUG_ON(VOICE_CALLREC_CFG80_OFF + VG_CALLREC_CFG80_LEN > VOICE_MAP_SIZE);
+		memcpy((u8 *)tx->buf + VOICE_CALLREC_CAL496_OFF, vg_callrec_cal496_spf, VG_CALLREC_CAL496_LEN);
+		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CAL496_OFF,
+					   tx->handle, VG_CALLREC_CAL496_LEN);
+		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 496 B) status %d\n",
+			 VG_CALLREC_CAL496_LEN, ret);
+		if (ret)
+			return ret;
+	}
 	ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4086 fmt", 0x4086, 0x08001024,
 				     vg_callrec_4086_cfg, sizeof(vg_callrec_4086_cfg));
 	if (ret)
@@ -2468,6 +2498,16 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	if (rec992) {
 		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
 					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
+		if (ret)
+			return ret;
+	}
+	/* callrec-dl-18 step 3 (F1144): stock's 80 B record OOB SET_CFG, after 0x4654 (variant 19) */
+	if (voice_shared.chainrx_variant == 19) {
+		memcpy((u8 *)tx->buf + VOICE_CALLREC_CFG80_OFF, vg_callrec_cfg80_spf, VG_CALLREC_CFG80_LEN);
+		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CFG80_OFF,
+					   tx->handle, VG_CALLREC_CFG80_LEN);
+		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 80 B) status %d\n",
+			 VG_CALLREC_CFG80_LEN, ret);
 		if (ret)
 			return ret;
 	}
