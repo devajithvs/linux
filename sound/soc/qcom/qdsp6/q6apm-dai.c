@@ -35,7 +35,8 @@
 #include "voice_hpcm_sh_blob.h"
 #include "voice_incall_record_blob.h"
 #include "voice_record_cal_blob.h"
-#include "voice_combined_callmusic_blob.h"
+#include "voice_callmusic_base_blob.h"
+#include "voice_callmusic_music_blob.h"
 #include "voice_callmusic_mix_cal_blob.h"
 #include <linux/workqueue.h>
 
@@ -86,6 +87,7 @@
 #define VOICE_CFG_OFF		0x4000
 #define VOICE_TX_CFG_OFF	0x4400
 #define VOICE_CALLMUSIC_CAL_OFF	0x6500	/* voice-callmusic (F1021): MFC 0x458b / mixer 0x458c cal, after the music cal */
+#define VOICE_MUSIC_OPEN_OFF	0x7000	/* voice-callmusic-port-3 (F1057): separate INCALL_MUSIC GRAPH_OPEN, after the record cal */
 #define VOICE_MUSIC_CAL_OFF	0x6400	/* after the merged Silent combined open at VOICE_GRAPH_OFF (4,512 B, F0964) */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
@@ -1050,11 +1052,12 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	 * blobs still timed out -110; probe the 15-module 2,208 B blob
 	 * restoring 0x4447 only.
 	 */
-	/* voice-callmusic (F1021): CallMusic opens the tx41 combined graph plus INCALL_MUSIC and the mixer */
+	/* voice-callmusic-port-3 (F1057): CallMusic opens the 2,320 B voice base (MFC 0x458b, no INCALL_MUSIC);
+	 * INCALL_MUSIC is its own GRAPH_OPEN after the TX START (q6apm_voice_callmusic_music_start). */
 	{
-		const u8 *open_blob = voice_shared.callmusic ? vg_open_callmusic_spf :
+		const u8 *open_blob = voice_shared.callmusic ? vg_callmusic_base_spf :
 				      voice_shared.hpcm_on ? vg_hpcm_open_combined_spf : vg_open_combined_fallback_spf;
-		u32 open_len = voice_shared.callmusic ? VG_OPEN_CALLMUSIC_LEN :
+		u32 open_len = voice_shared.callmusic ? VG_CALLMUSIC_BASE_LEN :
 			       voice_shared.hpcm_on ? VG_HPCM_OPEN_COMBINED_LEN : VG_OPEN_COMBINED_FALLBACK_LEN;
 
 		memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, open_blob, open_len);
@@ -1067,8 +1070,8 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	rx->open = true;
 	tx->open = true;
 
-	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open. */
-	if (voice_shared.hpcm_on || voice_shared.callmusic) {
+	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open (CallMusic opens it later). */
+	if (voice_shared.hpcm_on) {
 		ret = q6apm_voice_incall_music_cfg(dev, tx);
 		if (ret)
 			return ret;
@@ -2034,6 +2037,54 @@ static int q6apm_voice_callmusic_mix_cal(struct device *dev, struct q6apm_voice 
 /* voice-hpcm 20 (F0935): one GRAPH_PREPARE and one GRAPH_START for TX, plus INCALL_MUSIC in Silent.
  * The WR format is set between them, as before.
  */
+/* voice-callmusic-port-3 (F1057): INCALL_MUSIC 0xb00000d6 alone (CallMusic). Stock opens it as its own graph
+ * after the voice TX START (F1054, 22:01:06.452). Its cal SET_CFG, PREPARE, WR format and START follow.
+ */
+static const u32 voice_callmusic_music_sg[] = { 0xb00000d6 };
+
+static int q6apm_voice_callmusic_music_start(struct device *dev, struct q6apm_voice *tx)
+{
+	int ret;
+
+	BUILD_BUG_ON(VOICE_MUSIC_OPEN_OFF + VG_CALLMUSIC_MUSIC_LEN > VOICE_MAP_SIZE);
+	memcpy((u8 *)tx->buf + VOICE_MUSIC_OPEN_OFF, vg_callmusic_music_spf, VG_CALLMUSIC_MUSIC_LEN);
+	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
+				   tx->addr + VOICE_MUSIC_OPEN_OFF, tx->handle,
+				   VG_CALLMUSIC_MUSIC_LEN);
+	dev_info(dev, "voice: CallMusic INCALL_MUSIC 0xb00000d6 GRAPH_OPEN %u B status %d\n",
+		 VG_CALLMUSIC_MUSIC_LEN, ret);
+	if (ret)
+		return ret;
+	ret = q6apm_voice_incall_music_cfg(dev, tx);
+	if (ret)
+		return ret;
+	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_callmusic_music_sg,
+			      ARRAY_SIZE(voice_callmusic_music_sg),
+			      "CallMusic INCALL_MUSIC GRAPH_PREPARE");
+	if (ret)
+		return ret;
+	ret = q6apm_voice_hpcm_wr_fmt(dev, tx);
+	if (ret)
+		return ret;
+	return q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START, voice_callmusic_music_sg,
+			       ARRAY_SIZE(voice_callmusic_music_sg),
+			       "CallMusic INCALL_MUSIC GRAPH_START");
+}
+
+/* voice-callmusic-port-3 (F1057): INCALL_MUSIC is stopped and closed alone; the TX graph and the call stay up.
+ * Uses the music sub-graph list only and leaves the shared TX open flag alone.
+ */
+static void q6apm_voice_callmusic_music_down(struct device *dev, struct q6apm_voice *tx)
+{
+	if (!voice_shared.incall_open || !tx->port)
+		return;
+	q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_STOP, voice_callmusic_music_sg,
+			ARRAY_SIZE(voice_callmusic_music_sg), "CallMusic INCALL_MUSIC GRAPH_STOP");
+	q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_CLOSE, voice_callmusic_music_sg,
+			ARRAY_SIZE(voice_callmusic_music_sg), "CallMusic INCALL_MUSIC GRAPH_CLOSE");
+	voice_shared.incall_open = false;
+}
+
 static int q6apm_voice_tx_prepare_start(struct device *dev, struct q6apm_voice *tx, bool music)
 {
 	const u32 *sgs = music ? voice_tx_music_sg : voice_tx_paired_sg;
@@ -2224,10 +2275,16 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 
 	/* voice-hpcm 20 (F0935): TX and INCALL_MUSIC in one GRAPH_PREPARE and one GRAPH_START */
-	ret = q6apm_voice_tx_prepare_start(dev, tx, voice_shared.hpcm_on || voice_shared.callmusic);
+	ret = q6apm_voice_tx_prepare_start(dev, tx, voice_shared.hpcm_on);
 	if (ret)
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
+	/* voice-callmusic-port-3 (F1057): CallMusic's INCALL_MUSIC is its own graph after the TX START */
+	if (voice_shared.callmusic) {
+		ret = q6apm_voice_callmusic_music_start(dev, tx);
+		if (ret)
+			goto err;
+	}
 	/* HPCM (1n), stock order: the first stream's slots are queued after
 	 * both graphs have started, never before TX GRAPH_START */
 	if (q6apm_hpcm_wr_path(prtd->substream)) {
@@ -2263,6 +2320,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 err:
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK, rx, false,
 				 q6apm_voice_rx_sgs(), q6apm_voice_rx_nsg());
+	q6apm_voice_callmusic_music_down(dev, tx);
 	q6apm_voice_tx_teardown(dev, tx);
 	/* the HPCM unmap is sent through the base map's port, which the
 	 * shared teardown frees: unmap first */
@@ -2320,6 +2378,8 @@ static void q6apm_voice_shared_down(struct snd_soc_component *component)
 	q6apm_voice_teardown_sgs(dev, VOICE_DAI_ID_PLAYBACK,
 				 &voice_shared.rx, false,
 				 q6apm_voice_rx_sgs(), q6apm_voice_rx_nsg());
+	/* voice-callmusic-port-3 (F1057): hang-up or mode Off closes INCALL_MUSIC first, then the voice graph */
+	q6apm_voice_callmusic_music_down(dev, &voice_shared.tx);
 	q6apm_voice_tx_teardown(dev, &voice_shared.tx);
 	/* unmap before the shared teardown frees the base map's port */
 	q6apm_voice_hpcm_unmap(dev);
@@ -2338,6 +2398,9 @@ static void q6apm_voice_cleanup(struct snd_soc_component *component,
 		return;
 	}
 	prtd->voice_prepared = false;
+	/* voice-callmusic-port-3 (F1057): the playback end stops and closes INCALL_MUSIC alone; the call stays up */
+	if (voice_shared.callmusic && q6apm_hpcm_wr_path(prtd->substream))
+		q6apm_voice_callmusic_music_down(dev, &voice_shared.tx);
 	if (q6apm_hpcm_wr_path(prtd->substream)) {
 		cancel_work_sync(&voice_shared.hpcm_work);
 		spin_lock_irq(&voice_shared.hpcm_lock);
