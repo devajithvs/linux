@@ -38,6 +38,7 @@
 #include "voice_callmusic_base_blob.h"
 #include "voice_callmusic_music_blob.h"
 #include "voice_callmusic_mix_cal_blob.h"
+#include "voice_callmusic_music_cal_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -89,6 +90,7 @@
 #define VOICE_CALLMUSIC_CAL_OFF	0x6500	/* voice-callmusic (F1021): MFC 0x458b / mixer 0x458c cal, after the music cal */
 #define VOICE_MUSIC_OPEN_OFF	0x7000	/* voice-callmusic-port-3 (F1057): separate INCALL_MUSIC GRAPH_OPEN, after the record cal */
 #define VOICE_MUSIC_CAL_OFF	0x6400	/* after the merged Silent combined open at VOICE_GRAPH_OFF (4,512 B, F0964) */
+#define VOICE_CALLMUSIC_MUSIC_CAL_OFF	0x6600	/* voice-callmusic-port-4 (F1058): the stock 712 B INCALL_MUSIC cal, between the mix cal and the record cal */
 #define VCPM_MODULE_INSTANCE_ID	4
 #define VCPM_PARAM_ID_VSID	0x080011bc
 #define VCPM_PARAM_ID_TX_DEV_PP_CHANNEL_INFO	0x08001310
@@ -2042,6 +2044,25 @@ static int q6apm_voice_callmusic_mix_cal(struct device *dev, struct q6apm_voice 
  */
 static const u32 voice_callmusic_music_sg[] = { 0xb00000d6 };
 
+/* voice-callmusic-port-4 (F1058): the stock 712 B INCALL_MUSIC cal (26 records, 0x458f and 0x4591..0x4597), sent
+ * after the separate music GRAPH_OPEN in place of the 168 B lane cal (F0988 pruned). Silent keeps its 168 B cal.
+ */
+static int q6apm_voice_callmusic_music_cal(struct device *dev, struct q6apm_voice *tx)
+{
+	int ret;
+
+	BUILD_BUG_ON(VOICE_CALLMUSIC_MUSIC_CAL_OFF + VG_CALLMUSIC_MUSIC_CAL_LEN > VOICE_RECORD_CAL_OFF);
+	voice_shared.incall_open = true;
+	memcpy((u8 *)tx->buf + VOICE_CALLMUSIC_MUSIC_CAL_OFF, vg_callmusic_music_cal_spf,
+	       VG_CALLMUSIC_MUSIC_CAL_LEN);
+	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG,
+				   tx->addr + VOICE_CALLMUSIC_MUSIC_CAL_OFF, tx->handle,
+				   VG_CALLMUSIC_MUSIC_CAL_LEN);
+	dev_info(dev, "voice: CallMusic INCALL_MUSIC 0xb00000d6 post-open SET_CFG %u B (stock 712 B) status %d\n",
+		 VG_CALLMUSIC_MUSIC_CAL_LEN, ret);
+	return ret;
+}
+
 static int q6apm_voice_callmusic_music_start(struct device *dev, struct q6apm_voice *tx)
 {
 	int ret;
@@ -2055,7 +2076,7 @@ static int q6apm_voice_callmusic_music_start(struct device *dev, struct q6apm_vo
 		 VG_CALLMUSIC_MUSIC_LEN, ret);
 	if (ret)
 		return ret;
-	ret = q6apm_voice_incall_music_cfg(dev, tx);
+	ret = q6apm_voice_callmusic_music_cal(dev, tx);
 	if (ret)
 		return ret;
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_callmusic_music_sg,
