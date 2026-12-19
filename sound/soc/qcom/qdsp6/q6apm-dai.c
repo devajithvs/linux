@@ -45,6 +45,7 @@
 #include "voice_callmusic_chain_blob.h"
 #include "voice_callmusic_chainrx_blob.h"
 #include "voice_callmusic_chainrx_var_blob.h"
+#include "voice_callmusic_chainrx_bisect_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -1076,7 +1077,8 @@ static int q6apm_voice_stockpair_open(struct device *dev, struct q6apm_voice *rx
 	return q6apm_voice_post_open_cfg(dev, tx, true);
 }
 
-/* callrec-dl-5 (F1098): the CallMusicChainRec RX blob of the selected variant; 0 is the F1094 blob */
+/* callrec-dl-5 (F1098): the CallMusicChainRec RX blob of the selected variant; 0 is the F1094 blob.
+ * callrec-dl-7 (F1100): variants 5..9 are the bisection of the three added modules (V4 = all three). */
 static const u8 *chainrx_variant_blob(int v, u32 *len)
 {
 	switch (v) {
@@ -1084,6 +1086,11 @@ static const u8 *chainrx_variant_blob(int v, u32 *len)
 	case 2: *len = VG_CHAINRX_V2_LEN; return vg_chainrx_v2_spf;
 	case 3: *len = VG_CHAINRX_V3_LEN; return vg_chainrx_v3_spf;
 	case 4: *len = VG_CHAINRX_V4_LEN; return vg_chainrx_v4_spf;
+	case 5: *len = VG_CHAINRX_V5_LEN; return vg_chainrx_v5_spf;
+	case 6: *len = VG_CHAINRX_V6_LEN; return vg_chainrx_v6_spf;
+	case 7: *len = VG_CHAINRX_V7_LEN; return vg_chainrx_v7_spf;
+	case 8: *len = VG_CHAINRX_V8_LEN; return vg_chainrx_v8_spf;
+	case 9: *len = VG_CHAINRX_V9_LEN; return vg_chainrx_v9_spf;
 	default: *len = VG_CALLMUSIC_CHAINRX_LEN; return vg_callmusic_chainrx_spf;
 	}
 }
@@ -3769,7 +3776,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 	long val = ucontrol->value.integer.value[0];
 	int ret = 0;
 
-	if (val < 0 || val > 4)
+	if (val < 0 || val > 9)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
@@ -3785,7 +3792,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new q6apm_voice_hpcm_controls[] = {
 	SOC_ENUM_EXT("Voice HPCM Mode", q6apm_voice_hpcm_enum,
 		     q6apm_voice_hpcm_get, q6apm_voice_hpcm_put),
-	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 4, 0,
+	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 9, 0,
 		       q6apm_voice_chainrx_variant_get, q6apm_voice_chainrx_variant_put),
 };
 
