@@ -1004,8 +1004,6 @@ static int tfa987x_out_mute_put(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new tfa987x_profile_controls[] = {
 	SOC_ENUM_EXT("TFA Profile", tfa987x_profile_enum,
 		     tfa987x_profile_get, tfa987x_profile_put),
-	SOC_SINGLE_BOOL_EXT("TFA Output Mute", 0,
-			    tfa987x_out_mute_get, tfa987x_out_mute_put),
 };
 
 static int tfa987x_dai_startup(struct snd_pcm_substream *substream,
@@ -1131,6 +1129,26 @@ static struct snd_soc_dai_driver tfa987x_dai_driver[] = {
 static int tfa987x_component_probe(struct snd_soc_component *component)
 {
 	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+	struct snd_kcontrol_new *mute;
+	int ret;
+
+	/* "TFA 0x<addr> Output Mute" on every amplifier: the DAI trigger
+	 * unmutes both chips of the pair, so the silent call needs both off.
+	 */
+	mute = devm_kzalloc(priv->dev, sizeof(*mute), GFP_KERNEL);
+	if (!mute)
+		return -ENOMEM;
+	mute->iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	mute->name = devm_kasprintf(priv->dev, GFP_KERNEL,
+				    "TFA 0x%02x Output Mute", priv->addr);
+	if (!mute->name)
+		return -ENOMEM;
+	mute->info = snd_ctl_boolean_mono_info;
+	mute->get = tfa987x_out_mute_get;
+	mute->put = tfa987x_out_mute_put;
+	ret = snd_soc_add_component_controls(component, mute, 1);
+	if (ret)
+		return ret;
 
 	/* One "TFA Profile" control per card: expose it on the earpiece
 	 * amplifier (the chip whose container has the speakerR profile, the
