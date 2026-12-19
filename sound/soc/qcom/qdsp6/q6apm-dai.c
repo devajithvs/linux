@@ -2036,6 +2036,46 @@ static int q6apm_voice_callmusic_mix_cal(struct device *dev, struct q6apm_voice 
 	return ret;
 }
 
+/* voice-callmusic-port-5 (F1061, CS-3): the stock in-band configs of the CallMusic music path, sent before the
+ * INCALL_MUSIC PREPARE in stock's order (C3b: 0x458e at 22:01:06.558, 0x4590 at .572, 0x4591 at .582, PREPARE .596).
+ * The 30 B payloads are the stock bytes (results/audio/2026-12-19-callmusic-port-5-step1/inband-c3b-music.tsv):
+ * 0x458e PARAM_ID_MEDIA_FORMAT (48 kHz, 16-bit, 2 ch), 0x4590 and 0x4591 PARAM_ID_PCM_OUTPUT_FORMAT_CFG.
+ */
+static const u8 vg_callmusic_wr_fmt_cfg[30] = {
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x09, 0x12, 0x00, 0x00, 0x00,
+	0x80, 0xbb, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00, 0x10, 0x00, 0x0f, 0x00,
+	0x01, 0x00, 0x02, 0x00, 0x01, 0x02,
+};
+static const u8 vg_callmusic_pcm_4590_cfg[30] = {
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x09, 0x12, 0x00, 0x00, 0x00,
+	0x10, 0x00, 0x01, 0x00, 0x10, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x03, 0x00,
+	0x00, 0x00, 0x02, 0x00, 0x01, 0x02,
+};
+static const u8 vg_callmusic_pcm_4591_cfg[30] = {
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x09, 0x12, 0x00, 0x00, 0x00,
+	0x10, 0x00, 0x01, 0x00, 0x10, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x03, 0x00,
+	0x00, 0x00, 0xff, 0xff, 0x01, 0x02,
+};
+
+static int q6apm_voice_callmusic_stock_cfg(struct device *dev, struct q6apm_voice *tx)
+{
+	int ret;
+
+	ret = q6apm_voice_inband_cfg(dev, tx, "CallMusic WR fmt 0x458e", VOICE_INCALL_WR_IID,
+				     PARAM_ID_MEDIA_FORMAT, vg_callmusic_wr_fmt_cfg,
+				     sizeof(vg_callmusic_wr_fmt_cfg));
+	if (ret)
+		return ret;
+	ret = q6apm_voice_inband_cfg(dev, tx, "CallMusic PCM fmt 0x4590", 0x4590,
+				     PARAM_ID_PCM_OUTPUT_FORMAT_CFG, vg_callmusic_pcm_4590_cfg,
+				     sizeof(vg_callmusic_pcm_4590_cfg));
+	if (ret)
+		return ret;
+	return q6apm_voice_inband_cfg(dev, tx, "CallMusic PCM fmt 0x4591", 0x4591,
+				      PARAM_ID_PCM_OUTPUT_FORMAT_CFG, vg_callmusic_pcm_4591_cfg,
+				      sizeof(vg_callmusic_pcm_4591_cfg));
+}
+
 /* voice-hpcm 20 (F0935): one GRAPH_PREPARE and one GRAPH_START for TX, plus INCALL_MUSIC in Silent.
  * The WR format is set between them, as before.
  */
@@ -2079,12 +2119,13 @@ static int q6apm_voice_callmusic_music_start(struct device *dev, struct q6apm_vo
 	ret = q6apm_voice_callmusic_music_cal(dev, tx);
 	if (ret)
 		return ret;
+	/* voice-callmusic-port-5 (F1061, CS-3): stock's WR format and PCM output configs, before PREPARE */
+	ret = q6apm_voice_callmusic_stock_cfg(dev, tx);
+	if (ret)
+		return ret;
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_callmusic_music_sg,
 			      ARRAY_SIZE(voice_callmusic_music_sg),
 			      "CallMusic INCALL_MUSIC GRAPH_PREPARE");
-	if (ret)
-		return ret;
-	ret = q6apm_voice_hpcm_wr_fmt(dev, tx);
 	if (ret)
 		return ret;
 	return q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_START, voice_callmusic_music_sg,
