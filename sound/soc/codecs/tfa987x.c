@@ -972,6 +972,10 @@ static int tfa987x_out_mute_get(struct snd_kcontrol *kcontrol,
 
 	mutex_lock(&priv->lock);
 	ucontrol->value.integer.value[0] = priv->out_mute;
+	/* Each read logs the amplifier registers (0x10/0x11, AMPE, AMPS,
+	 * CLKS): the call script reads them with amixer cget.
+	 */
+	tfa987x_show_status(priv, "mute read");
 	mutex_unlock(&priv->lock);
 
 	return 0;
@@ -983,22 +987,27 @@ static int tfa987x_out_mute_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
 	bool mute = ucontrol->value.integer.value[0] != 0;
+	bool changed;
 	int ret = 0;
 
 	mutex_lock(&priv->lock);
-	if (mute == priv->out_mute) {
-		mutex_unlock(&priv->lock);
-		return 0;
-	}
+	changed = mute != priv->out_mute;
 	priv->out_mute = mute;
-	if (mute && priv->running)
+	/* A mute always writes AMPE=0, whether or not the driver thinks the
+	 * stream is running. The F1082 call had running=false, and the old gate
+	 * left the amplifier as it was.
+	 */
+	if (mute) {
+		tfa987x_show_status(priv, "out mute before");
 		ret = tfa987x_mute(priv);
+		tfa987x_show_status(priv, "out mute after");
+	}
 	mutex_unlock(&priv->lock);
 
-	dev_info(priv->dev, "TFA Output Mute %s, amp %s\n",
-		 mute ? "on" : "off", mute ? "off" : "unchanged");
+	dev_info(priv->dev, "TFA Output Mute %s, AMPE forced %s (running %d), ret %d\n",
+		 mute ? "on" : "off", mute ? "0" : "unchanged", priv->running, ret);
 
-	return ret < 0 ? ret : 1;
+	return ret < 0 ? ret : changed;
 }
 
 static const struct snd_kcontrol_new tfa987x_profile_controls[] = {
@@ -1029,8 +1038,8 @@ static int tfa987x_dai_hw_params(struct snd_pcm_substream *substream,
 	unsigned int rate = params_rate(params);
 	int prof;
 
-	dev_info(dai->dev, "hw_params: %u Hz, %u ch, %u-bit\n", rate,
-		 params_channels(params),
+	dev_info(dai->dev, "hw_params addr 0x%02x: %u Hz, %u ch, %u-bit\n",
+		 priv->addr, rate, params_channels(params),
 		 snd_pcm_format_width(params_format(params)));
 
 	mutex_lock(&priv->lock);
@@ -1065,6 +1074,9 @@ static int tfa987x_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	int ret = 0;
 
 	mutex_lock(&priv->lock);
+	dev_info(dai->dev, "trigger addr 0x%02x cmd %d out_mute %d running %d\n",
+		 priv->addr, cmd, priv->out_mute, priv->running);
+	tfa987x_show_status(priv, "trigger before");
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1079,6 +1091,7 @@ static int tfa987x_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 		break;
 	}
 
+	tfa987x_show_status(priv, "trigger after");
 	mutex_unlock(&priv->lock);
 
 	return ret;
