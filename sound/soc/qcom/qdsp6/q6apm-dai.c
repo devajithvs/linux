@@ -39,6 +39,7 @@
 #include "voice_callmusic_music_blob.h"
 #include "voice_callmusic_mix_cal_blob.h"
 #include "voice_callmusic_music_cal_blob.h"
+#include "voice_stockpair_rx_blob.h"
 #include <linux/workqueue.h>
 
 #define DRV_NAME "q6apm-dai"
@@ -210,7 +211,9 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_MAP_SIZE	ALIGN(VOICE_HPCM_WR_RING_BYTES + VOICE_HPCM_RD_RING_BYTES, 4096)
 /* voice-callmusic (F1021): CallMusic = the tx41 call path (mic live) with INCALL_MUSIC and WR playback;
  * it never opens RD or the record graph and is never Silent. */
-enum { VOICE_HPCM_OFF, VOICE_HPCM_SILENT, VOICE_HPCM_CALLMUSIC };
+/* voice-callmusic-stockpair (F1071): StockPair = CallMusic with the stock VoLTE pair opened instead of our combined and
+ * non-proxy opens (RX 3,264 B, TX 3,704 B, stock's SET_CFGs; F1061). Music only: no record, no mix cal. */
+enum { VOICE_HPCM_OFF, VOICE_HPCM_SILENT, VOICE_HPCM_CALLMUSIC, VOICE_HPCM_STOCKPAIR };
 
 struct q6apm_dai_rtd;
 static void q6apm_hpcm_work(struct work_struct *work);
@@ -1019,6 +1022,35 @@ static int q6apm_voice_inband_cfg(struct device *dev, struct q6apm_voice *vg,
 				  const char *label, u32 iid, u32 pid,
 				  const void *val, u32 bytes);
 
+/* voice-callmusic-stockpair (F1071): StockPair opens the stock VoLTE pair in stock's order (12-15 gsl trace, F1061):
+ * RX GRAPH_OPEN 3,264 B, RX SET_CFG 232 B, TX GRAPH_OPEN 3,704 B, TX SET_CFG 208 B. The SH graph is opened before
+ * this (the pair references 0x4612 and 0x4614). The combined, non-proxy, mix-cal and record cfgs are not sent. */
+static int q6apm_voice_stockpair_open(struct device *dev, struct q6apm_voice *rx,
+				      struct q6apm_voice *tx)
+{
+	int ret;
+
+	memcpy((u8 *)rx->buf + VOICE_GRAPH_OFF, vg_stockpair_rx_open_spf, VG_STOCKPAIR_RX_OPEN_LEN);
+	ret = q6apm_voice_oob_send(dev, rx, APM_CMD_GRAPH_OPEN, rx->addr + VOICE_GRAPH_OFF,
+				   rx->handle, VG_STOCKPAIR_RX_OPEN_LEN);
+	dev_info(dev, "voice: StockPair RX GRAPH_OPEN %u B status %d\n", VG_STOCKPAIR_RX_OPEN_LEN, ret);
+	if (ret)
+		return ret;
+	rx->open = true;
+	ret = q6apm_voice_post_open_cfg(dev, rx, false);
+	if (ret)
+		return ret;
+
+	memcpy((u8 *)tx->buf + VOICE_GRAPH_OFF, vg_tx_open_spf, VG_TX_OPEN_LEN);
+	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN, tx->addr + VOICE_GRAPH_OFF,
+				   tx->handle, VG_TX_OPEN_LEN);
+	dev_info(dev, "voice: StockPair TX GRAPH_OPEN %u B status %d\n", VG_TX_OPEN_LEN, ret);
+	if (ret)
+		return ret;
+	tx->open = true;
+	return q6apm_voice_post_open_cfg(dev, tx, true);
+}
+
 static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 				   struct q6apm_dai_data *pdata,
 				   struct q6apm_voice *rx,
@@ -1044,6 +1076,10 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 		rx->map = NULL;
 		return ret;
 	}
+
+	/* voice-callmusic-stockpair (F1071): the stock pair replaces the combined and non-proxy opens */
+	if (voice_shared.hpcm == VOICE_HPCM_STOCKPAIR)
+		return q6apm_voice_stockpair_open(dev, rx, tx);
 
 	/* One 4-proxy-SG combined GRAPH_OPEN (F0873/F0880/F0882/F0883: RX
 	 * 0xb0000044 + 0xb0000040, TX 0xb000003f + 0xb00000b1) sent via the RX
@@ -2264,7 +2300,8 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		return -EINVAL;
 
 	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
-	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC;
+	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC ||
+				 voice_shared.hpcm == VOICE_HPCM_STOCKPAIR;
 
 	/* Stock opens the shared 3-SG graph (b000016a,b000002d,b000002e)
 	 * first so its modules 0x4612/0x4614 exist as connection endpoints
@@ -2853,7 +2890,8 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	 * constraints.  The open takes the mode from the control itself.
 	 */
 	voice_shared.hpcm_on = voice_shared.hpcm == VOICE_HPCM_SILENT;
-	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC;
+	voice_shared.callmusic = voice_shared.hpcm == VOICE_HPCM_CALLMUSIC ||
+				 voice_shared.hpcm == VOICE_HPCM_STOCKPAIR;
 	/* voice-hpcm 68 (F0982): Silent capture waits up to 5 s for the RD ring, not the 100 ms default */
 	if (voice_shared.hpcm_on && prtd->voice &&
 	    substream->stream == SNDRV_PCM_STREAM_CAPTURE)
@@ -3531,7 +3569,7 @@ static struct snd_soc_dai_driver q6apm_voice_dais[] = {
 	},
 };
 
-static const char * const q6apm_voice_hpcm_texts[] = { "Off", "Silent", "CallMusic" };
+static const char * const q6apm_voice_hpcm_texts[] = { "Off", "Silent", "CallMusic", "StockPair" };
 static SOC_ENUM_SINGLE_EXT_DECL(q6apm_voice_hpcm_enum, q6apm_voice_hpcm_texts);
 
 static int q6apm_voice_hpcm_get(struct snd_kcontrol *kcontrol,
@@ -3548,11 +3586,12 @@ static int q6apm_voice_hpcm_put(struct snd_kcontrol *kcontrol,
 	int val = ucontrol->value.enumerated.item[0];
 	int ret = 0;
 
-	if (val < VOICE_HPCM_OFF || val > VOICE_HPCM_CALLMUSIC)
+	if (val < VOICE_HPCM_OFF || val > VOICE_HPCM_STOCKPAIR)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	/* voice-callmusic F1029: leaving CallMusic releases the call hold (the last user) and tears the graph down */
-	if (voice_shared.call_hold && val != VOICE_HPCM_CALLMUSIC && voice_shared.users == 1) {
+	if (voice_shared.call_hold && val != VOICE_HPCM_CALLMUSIC && val != VOICE_HPCM_STOCKPAIR &&
+	    voice_shared.users == 1) {
 		voice_shared.call_hold = false;
 		voice_shared.users = 0;
 		q6apm_voice_shared_down(snd_kcontrol_chip(kcontrol));
