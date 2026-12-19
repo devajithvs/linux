@@ -44,6 +44,7 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#define TFA987X_REG_CTRL0	0x00	/* PWDN (bit 0), AMPE (bit 3) */
 #define TFA987X_REG_STATUS1	0x10
 #define TFA987X_REG_STATUS2	0x11
 #define TFA987X_REG_REVISION	0x03
@@ -642,7 +643,7 @@ static void tfa987x_show_sense(struct tfa987x_priv *priv, const char *when)
 static void tfa987x_show_status(struct tfa987x_priv *priv, const char *when)
 {
 	unsigned int clks = 0, plls = 0, amps = 0, arefs = 0, sws = 0;
-	unsigned int st1 = 0, st2 = 0;
+	unsigned int st1 = 0, st2 = 0, ctrl0 = 0, pwdn = 0, ampe = 0;
 	int ret;
 
 	ret = regmap_read(priv->regmap, TFA987X_REG_STATUS1, &st1);
@@ -662,6 +663,12 @@ static void tfa987x_show_status(struct tfa987x_priv *priv, const char *when)
 	dev_info(priv->dev,
 		 "%s: 0x10=0x%04x 0x11=0x%04x CLKS=%u PLLS=%u AREFS=%u AMPS=%u SWS=%u\n",
 		 when, st1, st2, clks, plls, arefs, amps, sws);
+	/* The control register: a forced mute must leave PWDN=1 and AMPE=0. */
+	regmap_read(priv->regmap, TFA987X_REG_CTRL0, &ctrl0);
+	tfa987x_bf_read(priv, BF_PWDN, &pwdn);
+	tfa987x_bf_read(priv, BF_AMPE, &ampe);
+	dev_info(priv->dev, "%s: 0x00=0x%04x PWDN=%u AMPE=%u\n",
+		 when, ctrl0, pwdn, ampe);
 	dev_info(priv->dev,
 		 "%s: fault bits OTDS/OCDS/UVDS/MANALARM/NOCLK/TDMERR/DCIL/TDMLUTER = %u%u%u%u%u%u%u%u\n",
 		 when,
@@ -771,6 +778,12 @@ static int tfa987x_apply_container(struct tfa987x_priv *priv)
 static int tfa987x_start(struct tfa987x_priv *priv)
 {
 	int ret;
+
+	/* A forced output mute holds PWDN=1: no start (PWDN=0, the container,
+	 * TDMSPKE=1) may run while it is set (F1084).
+	 */
+	if (priv->out_mute)
+		return -EBUSY;
 
 	ret = tfa987x_power_up(priv);
 	if (ret)
@@ -1000,12 +1013,19 @@ static int tfa987x_out_mute_put(struct snd_kcontrol *kcontrol,
 	if (mute) {
 		tfa987x_show_status(priv, "out mute before");
 		ret = tfa987x_mute(priv);
+		/* AMPE=0 alone did not hold the amplifier off (F1084: AMPS=1
+		 * SWS=1 during the melody). Power the part down as well, so its
+		 * state machine has nothing to engage.
+		 */
+		if (!ret)
+			ret = tfa987x_bf_write(priv, BF_PWDN, 1);
 		tfa987x_show_status(priv, "out mute after");
 	}
 	mutex_unlock(&priv->lock);
 
-	dev_info(priv->dev, "TFA Output Mute %s, AMPE forced %s (running %d), ret %d\n",
-		 mute ? "on" : "off", mute ? "0" : "unchanged", priv->running, ret);
+	dev_info(priv->dev, "TFA Output Mute %s, AMPE forced %s, PWDN %s (running %d), ret %d\n",
+		 mute ? "on" : "off", mute ? "0" : "unchanged",
+		 mute ? "1" : "unchanged", priv->running, ret);
 
 	return ret < 0 ? ret : changed;
 }
