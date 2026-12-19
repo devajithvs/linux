@@ -1092,7 +1092,8 @@ static const u8 *chainrx_variant_blob(int v, u32 *len)
 	case 7: *len = VG_CHAINRX_V7_LEN; return vg_chainrx_v7_spf;
 	case 8: *len = VG_CHAINRX_V8_LEN; return vg_chainrx_v8_spf;
 	case 9: *len = VG_CHAINRX_V9_LEN; return vg_chainrx_v9_spf;
-	case 10: *len = VG_CHAINRX_V10_LEN; return vg_chainrx_v10_spf;
+	case 10:
+	case 12: *len = VG_CHAINRX_V10_LEN; return vg_chainrx_v10_spf;
 	case 11: *len = VG_CHAINRX_V11_LEN; return vg_chainrx_v11_spf;
 	default: *len = VG_CALLMUSIC_CHAINRX_LEN; return vg_callmusic_chainrx_spf;
 	}
@@ -2522,7 +2523,7 @@ static int q6apm_voice_paired_start(struct snd_soc_component *component,
 		goto err;
 	dev_info(dev, "voice: TX GRAPH STARTED status 0\n");
 	/* voice-callmusic-port-3 (F1057): CallMusic's INCALL_MUSIC is its own graph after the TX START */
-	if (voice_shared.callmusic) {
+	if (voice_shared.callmusic && voice_shared.chainrx_variant != 12) {
 		ret = q6apm_voice_callmusic_music_start(dev, tx);
 		if (ret)
 			goto err;
@@ -3781,7 +3782,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 	long val = ucontrol->value.integer.value[0];
 	int ret = 0;
 
-	if (val < 0 || val > 11)
+	if (val < 0 || val > 12)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
@@ -3797,7 +3798,7 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new q6apm_voice_hpcm_controls[] = {
 	SOC_ENUM_EXT("Voice HPCM Mode", q6apm_voice_hpcm_enum,
 		     q6apm_voice_hpcm_get, q6apm_voice_hpcm_put),
-	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 11, 0,
+	SOC_SINGLE_EXT("Callrec Variant", 0, 0, 12, 0,
 		       q6apm_voice_chainrx_variant_get, q6apm_voice_chainrx_variant_put),
 };
 
