@@ -185,6 +185,7 @@ struct tfa987x_priv {
 	bool running;
 	unsigned int rate;
 	bool receiver;
+	bool out_mute;
 };
 
 static const struct regmap_config tfa987x_regmap_config = {
@@ -787,6 +788,14 @@ static int tfa987x_unmute(struct tfa987x_priv *priv)
 	unsigned int plls;
 	int ret;
 
+	/* Forced output mute (silent call): the stream runs, the amplifier
+	 * stays off (AMPE=0, no DSP start), so nothing reaches the earpiece.
+	 */
+	if (priv->out_mute) {
+		dev_info(priv->dev, "unmute skipped: output muted, amp stays off\n");
+		return 0;
+	}
+
 	if (!priv->configured) {
 		ret = tfa987x_start(priv);
 		if (ret)
@@ -949,9 +958,54 @@ static int tfa987x_profile_put(struct snd_kcontrol *kcontrol,
 	return changed;
 }
 
+/*
+ * "TFA Output Mute" (earpiece chip only): 1 turns the amplifier off with
+ * AMPE=0 and keeps later unmutes from starting it, so the call's stream runs
+ * with nothing sent to the part. 0 lifts the forced mute; the amplifier
+ * starts again at the next stream start.
+ */
+static int tfa987x_out_mute_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&priv->lock);
+	ucontrol->value.integer.value[0] = priv->out_mute;
+	mutex_unlock(&priv->lock);
+
+	return 0;
+}
+
+static int tfa987x_out_mute_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tfa987x_priv *priv = snd_soc_component_get_drvdata(component);
+	bool mute = ucontrol->value.integer.value[0] != 0;
+	int ret = 0;
+
+	mutex_lock(&priv->lock);
+	if (mute == priv->out_mute) {
+		mutex_unlock(&priv->lock);
+		return 0;
+	}
+	priv->out_mute = mute;
+	if (mute && priv->running)
+		ret = tfa987x_mute(priv);
+	mutex_unlock(&priv->lock);
+
+	dev_info(priv->dev, "TFA Output Mute %s, amp %s\n",
+		 mute ? "on" : "off", mute ? "off" : "unchanged");
+
+	return ret < 0 ? ret : 1;
+}
+
 static const struct snd_kcontrol_new tfa987x_profile_controls[] = {
 	SOC_ENUM_EXT("TFA Profile", tfa987x_profile_enum,
 		     tfa987x_profile_get, tfa987x_profile_put),
+	SOC_SINGLE_BOOL_EXT("TFA Output Mute", 0,
+			    tfa987x_out_mute_get, tfa987x_out_mute_put),
 };
 
 static int tfa987x_dai_startup(struct snd_pcm_substream *substream,
