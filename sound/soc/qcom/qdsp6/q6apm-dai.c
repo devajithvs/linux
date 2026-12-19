@@ -3859,7 +3859,8 @@ static int q6apm_voice_chainrx_variant_put(struct snd_kcontrol *kcontrol,
 	long val = ucontrol->value.integer.value[0];
 	int ret = 0;
 
-	if (val < 0 || val > 15)
+	/* callrec-dl-16 (F1115): the range is 0..17 (the control's max) */
+	if (val < 0 || val > 17)
 		return -EINVAL;
 	mutex_lock(&voice_shared.lock);
 	if (voice_shared.users) {
