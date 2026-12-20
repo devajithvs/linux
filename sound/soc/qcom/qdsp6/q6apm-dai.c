@@ -132,8 +132,8 @@
 #define VOICE_INCALL_MUSIC_CNV_IID	0x4591	/* PCM_CNV in INCALL_MUSIC 0xb00000d6 (voice-hpcm 66) */
 #define VOICE_CALLREC_OPEN_OFF	0x7400	/* voice-callrec (F1066): separate INCALL_RECORD GRAPH_OPEN, after the music open */
 /* callrec-dl-18 step 3 (F1144): stock's record out-of-band SET_CFGs, variant 19 only (record map, after the V16 open) */
-#define VOICE_CALLREC_CAL496_OFF	0x7800	/* 496 B, after GRAPH_OPEN and before 0x4086 */
-#define VOICE_CALLREC_CFG80_OFF	0x7a00	/* 80 B, after the 0x4654 cfg */
+#define VOICE_CALLREC_CAL496_OFF	0x7850	/* 496 B, after the 1,096 B GRAPH_OPEN (0x7400..0x7848; callrec-dl-25 F1158) and before 0x4086 */
+#define VOICE_CALLREC_CFG80_OFF	0x7a50	/* 80 B, after the 496 B cal (0x7850..0x7a40; moved from 0x7a00 by callrec-dl-25) */
 /* callrec-dl-18 step 3 (F1144): stock's 656 B RX out-of-band SET_CFG, variant 19, on the RX map after the combined open */
 #define VOICE_RX_CAL656_OFF	0x7000
 #define VOICE_RECORD_CAL_OFF	0x6a00	/* INCALL_RECORD SET_CFG on tx, after the combined open (F0964) */
