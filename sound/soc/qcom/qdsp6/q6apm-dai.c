@@ -216,7 +216,8 @@ struct q6apm_voice_mgmt {
 #define VOICE_HPCM_PERIODS	8
 #define VOICE_HPCM_WR_PERIODS	4
 #define VOICE_HPCM_WR_PERIOD_BYTES	3840
-#define VOICE_HPCM_RD_PERIOD_BYTES	960
+/* callrec-dl-26 (F1117 item 3): RD buffer 640 B, stock's size (DONE about 20 ms at the record's 16 kHz; was 960 B, 30 ms). */
+#define VOICE_HPCM_RD_PERIOD_BYTES	640
 #define VOICE_HPCM_WR_RING_BYTES	(VOICE_HPCM_WR_PERIODS * VOICE_HPCM_WR_PERIOD_BYTES)
 #define VOICE_HPCM_RD_RING_BYTES	(VOICE_HPCM_PERIODS * VOICE_HPCM_RD_PERIOD_BYTES)
 #define VOICE_HPCM_WR_OFF	0
@@ -2400,7 +2401,7 @@ static int q6apm_voice_incall_record_cfg(struct device *dev, struct q6apm_voice 
 /* voice-callrec (F1066): CallRecord opens INCALL_RECORD 0xb00000d0 as its own GRAPH_OPEN after the voice TX START
  * (stock order, F1054). The open is the 992 B record with 0x4654 removed (voice_callrec_record_blob.h). Its in-band
  * SET_CFGs are stock's: 0x4086 (72 B), then 0x455b and 0x455a (88 B each); stock's 0x4654 80 B cfg has no module to go
- * to, so it is not sent. RD 0x455d keeps PARAM_ID_RD_SH_MEM_CFG {480, 0} (F0964). PREPARE and START follow.
+ * to, so it is not sent. RD 0x455d gets no SET_CFG (callrec-dl-26, F1117 item 3; F0964 sent {480, 0}). PREPARE and START follow.
  * STOP and CLOSE are sent alone at the record capture's end, and before the voice graph at hang-up.
  */
 static const u32 voice_callrec_record_sg[] = { 0xb00000d0 };
@@ -2428,7 +2429,6 @@ static const u8 vg_callrec_4654_cfg[18] = {
 
 static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 {
-	const u32 rd_cfg[2] = { 0, 0 };
 	/* callrec-dl-12 (F1108): variants 14 and 15 open the 992 B record (0x4654 back); 13 keeps the 944 B record */
 	const bool rec992 = voice_shared.chainrx_variant == 14 || voice_shared.chainrx_variant == 15 ||
 			    voice_shared.chainrx_variant == 16 || voice_shared.chainrx_variant == 17 ||
@@ -2480,10 +2480,7 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 				     vg_callrec_pcm_enc_cfg, sizeof(vg_callrec_pcm_enc_cfg));
 	if (ret)
 		return ret;
-	ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord RD cfg", VOICE_INCALL_RD_IID,
-				     PARAM_ID_RD_SH_MEM_CFG, rd_cfg, sizeof(rd_cfg));
-	if (ret)
-		return ret;
+	/* callrec-dl-26 (F1117 item 3): no 0x455d SET_CFG; stock sends none, so the RD module keeps its default. */
 	if (rec992) {
 		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
 					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
