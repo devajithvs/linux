@@ -1223,6 +1223,17 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	rx->open = true;
 	tx->open = true;
 
+	/* callrec-dl-18 step 3 (F1144): stock's 656 B RX OOB SET_CFG, after the first RX open (variant 19) */
+	if (voice_shared.callrec && voice_shared.chainrx_variant == 19) {
+		BUILD_BUG_ON(VOICE_RX_CAL656_OFF + VG_RX_CAL656_LEN > VOICE_MAP_SIZE);
+		memcpy((u8 *)rx->buf + VOICE_RX_CAL656_OFF, vg_rx_cal656_spf, VG_RX_CAL656_LEN);
+		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_SET_CFG, rx->addr + VOICE_RX_CAL656_OFF,
+					   rx->handle, VG_RX_CAL656_LEN);
+		dev_info(dev, "voice: RX OOB SET_CFG %u B (stock 656 B) status %d\n", VG_RX_CAL656_LEN, ret);
+		if (ret)
+			return ret;
+	}
+
 	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open (CallMusic opens it later). */
 	if (voice_shared.hpcm_on) {
 		ret = q6apm_voice_incall_music_cfg(dev, tx);
@@ -2476,6 +2487,22 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 				     vg_callrec_4086_cfg, sizeof(vg_callrec_4086_cfg));
 	if (ret)
 		return ret;
+	/* callrec-dl-36 (F1186): variant 19 uses stock's order: 0x4654 before 0x455b/0x455a, with the 80 B record
+	 * OOB SET_CFG between them (stock: OPEN, OOB 496, 0x4086, 0x4654, OOB 80, 0x455b, 0x455a, PREPARE). */
+	if (voice_shared.chainrx_variant == 19) {
+		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
+					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
+		if (ret)
+			return ret;
+		BUILD_BUG_ON(VOICE_CALLREC_CFG80_OFF + VG_CALLREC_CFG80_LEN > VOICE_MAP_SIZE);
+		memcpy((u8 *)tx->buf + VOICE_CALLREC_CFG80_OFF, vg_callrec_cfg80_spf, VG_CALLREC_CFG80_LEN);
+		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CFG80_OFF,
+					   tx->handle, VG_CALLREC_CFG80_LEN);
+		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 80 B row) status %d\n",
+			 VG_CALLREC_CFG80_LEN, ret);
+		if (ret)
+			return ret;
+	}
 	ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x455b PCM fmt", 0x455b, 0x08001008,
 				     vg_callrec_pcm_enc_cfg, sizeof(vg_callrec_pcm_enc_cfg));
 	if (ret)
@@ -2485,7 +2512,7 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	if (ret)
 		return ret;
 	/* callrec-dl-26 (F1117 item 3): no 0x455d SET_CFG; stock sends none, so the RD module keeps its default. */
-	if (rec992) {
+	if (rec992 && voice_shared.chainrx_variant != 19) {
 		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
 					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
 		if (ret)
