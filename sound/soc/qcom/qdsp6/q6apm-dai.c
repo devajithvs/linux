@@ -2490,16 +2490,6 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 		if (ret)
 			return ret;
 	}
-	/* callrec-dl-18 step 3 (F1144): stock's 80 B record OOB SET_CFG, after 0x4654 (variant 19) */
-	if (voice_shared.chainrx_variant == 19) {
-		memcpy((u8 *)tx->buf + VOICE_CALLREC_CFG80_OFF, vg_callrec_cfg80_spf, VG_CALLREC_CFG80_LEN);
-		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CFG80_OFF,
-					   tx->handle, VG_CALLREC_CFG80_LEN);
-		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 80 B) status %d\n",
-			 VG_CALLREC_CFG80_LEN, ret);
-		if (ret)
-			return ret;
-	}
 	ret = q6apm_voice_cmd(dev, tx, APM_CMD_GRAPH_PREPARE, voice_callrec_record_sg,
 			      ARRAY_SIZE(voice_callrec_record_sg),
 			      "CallRecord INCALL_RECORD GRAPH_PREPARE");
