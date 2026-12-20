@@ -37,6 +37,7 @@
 #include "voice_callrec_record_blob.h"
 #include "voice_callrec_v16_blob.h"
 #include "voice_callrec_stock_cal_blob.h"
+#include "voice_callrec_nodx4654_blob.h"
 #include "voice_record_cal_blob.h"
 #include "voice_callmusic_base_blob.h"
 #include "voice_callmusic_music_blob.h"
@@ -2437,17 +2438,18 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	 * callrec-dl-18 (F1118): variants 18 and 19 use the variant 16 record. */
 	const bool rec16 = voice_shared.chainrx_variant == 16 || voice_shared.chainrx_variant == 18 ||
 			   voice_shared.chainrx_variant == 19;
-	const u8 *rec_open = rec16 ? vg_callrec_v16_rec_spf :
+	/* callrec-dl-35 (F1176): variant 19 opens the V16 record with 0x4654 pruned and the 0x08001061 link removed
+	 * (976 B, voice_callrec_nodx4654_blob.h); no 0x4654 cfg is sent with it. */
+	const bool no4654 = voice_shared.chainrx_variant == 19;
+	const u8 *rec_open = no4654 ? vg_callrec_nodx4654_rec_spf :
+			     rec16 ? vg_callrec_v16_rec_spf :
 			     voice_shared.chainrx_variant == 17 ? vg_callrec_v17_rec_spf :
 			     rec992 ? vg_incall_record_open_spf : vg_callrec_record_open_spf;
-	const u32 rec_open_len = rec16 ? VG_CALLREC_V16_REC_LEN :
+	const u32 rec_open_len = no4654 ? VG_CALLREC_NODX4654_REC_LEN :
+				 rec16 ? VG_CALLREC_V16_REC_LEN :
 				 voice_shared.chainrx_variant == 17 ? VG_CALLREC_V17_REC_LEN :
 				 rec992 ? VG_INCALL_RECORD_OPEN_LEN : VG_CALLREC_RECORD_OPEN_LEN;
 	int ret;
-
-	/* callrec-dl-30 (F1168): stock opens the record 4.6-9.5 s after TX START; wait 5 s before GRAPH_OPEN */
-	dev_info(dev, "callrec delay 5000 ms\n");
-	msleep(5000);
 
 	BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_CALLREC_V16_REC_LEN > VOICE_MAP_SIZE);
 	memcpy((u8 *)tx->buf + VOICE_CALLREC_OPEN_OFF, rec_open, rec_open_len);
@@ -2485,7 +2487,7 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	if (ret)
 		return ret;
 	/* callrec-dl-26 (F1117 item 3): no 0x455d SET_CFG; stock sends none, so the RD module keeps its default. */
-	if (rec992) {
+	if (rec992 && !no4654) {
 		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
 					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
 		if (ret)
