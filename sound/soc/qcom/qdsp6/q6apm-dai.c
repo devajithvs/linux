@@ -2445,6 +2445,10 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 				 rec992 ? VG_INCALL_RECORD_OPEN_LEN : VG_CALLREC_RECORD_OPEN_LEN;
 	int ret;
 
+	/* callrec-dl-30 (F1168): stock opens the record 4.6-9.5 s after TX START; wait 5 s before GRAPH_OPEN */
+	dev_info(dev, "callrec delay 5000 ms\n");
+	msleep(5000);
+
 	BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_CALLREC_V16_REC_LEN > VOICE_MAP_SIZE);
 	memcpy((u8 *)tx->buf + VOICE_CALLREC_OPEN_OFF, rec_open, rec_open_len);
 	ret = q6apm_voice_oob_send(dev, tx, APM_CMD_GRAPH_OPEN,
