@@ -3123,6 +3123,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	struct device *dev = component->dev;
 	struct q6apm_dai_data *pdata;
 	struct q6apm_dai_rtd *prtd;
+	unsigned int step;
 	int graph_id, ret;
 
 	graph_id = cpu_dai->driver->id;
@@ -3212,13 +3213,17 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	}
 
 	/* setup 10ms latency to accommodate DSP restrictions */
-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
+	/* callrec-dl-26 step 2 (F1161): the callrec capture's period is the RD buffer, 640 B of mono S16 = 320 frames
+	 * (stock's 20 ms at 16 kHz), so its step is 320 frames; every other path keeps 480 frames. */
+	step = voice_shared.callrec && substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
+	       VOICE_HPCM_RD_PERIOD_BYTES / 2 : 480;
+	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
 		goto err;
 	}
 
-	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
+	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n", ret);
 		goto err;
