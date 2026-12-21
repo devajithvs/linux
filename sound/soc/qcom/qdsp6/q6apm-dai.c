@@ -1223,16 +1223,7 @@ static int q6apm_voice_open_paired(struct device *dev, struct q6apm *apm,
 	rx->open = true;
 	tx->open = true;
 
-	/* callrec-dl-18 step 3 (F1144): stock's 656 B RX OOB SET_CFG, after the first RX open (variant 19) */
-	if (voice_shared.callrec && voice_shared.chainrx_variant == 19) {
-		BUILD_BUG_ON(VOICE_RX_CAL656_OFF + VG_RX_CAL656_LEN > VOICE_MAP_SIZE);
-		memcpy((u8 *)rx->buf + VOICE_RX_CAL656_OFF, vg_rx_cal656_spf, VG_RX_CAL656_LEN);
-		ret = q6apm_voice_oob_send(dev, rx, APM_CMD_SET_CFG, rx->addr + VOICE_RX_CAL656_OFF,
-					   rx->handle, VG_RX_CAL656_LEN);
-		dev_info(dev, "voice: RX OOB SET_CFG %u B (stock 656 B) status %d\n", VG_RX_CAL656_LEN, ret);
-		if (ret)
-			return ret;
-	}
+	/* callrec-dl-37 (F1191 option b): the 656 B RX OOB SET_CFG is not sent (F1191: rejected at status 1 on the RX handle) */
 
 	/* voice-hpcm 21 (F0936): Silent's INCALL_MUSIC sub-graph is part of this open (CallMusic opens it later). */
 	if (voice_shared.hpcm_on) {
