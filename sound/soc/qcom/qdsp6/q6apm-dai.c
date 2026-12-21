@@ -133,7 +133,7 @@
 #define VOICE_CALLREC_OPEN_OFF	0x7400	/* voice-callrec (F1066): separate INCALL_RECORD GRAPH_OPEN, after the music open */
 /* callrec-dl-18 step 3 (F1144): stock's record out-of-band SET_CFGs, variant 19 only (record map, after the V16 open) */
 #define VOICE_CALLREC_CAL496_OFF	0x7850	/* 496 B, after the 1,096 B GRAPH_OPEN (0x7400..0x7848; callrec-dl-25 F1158) and before 0x4086 */
-#define VOICE_CALLREC_CFG80_OFF	0x7a50	/* 80 B, after the 496 B cal (0x7850..0x7a40; moved from 0x7a00 by callrec-dl-25) */
+#define VOICE_CALLREC_CFG96_OFF	0x7a50	/* 96 B, after the 496 B cal (0x7850..0x7a40; moved from 0x7a00 by callrec-dl-25) */
 /* callrec-dl-18 step 3 (F1144): stock's 656 B RX out-of-band SET_CFG, variant 19, on the RX map after the combined open */
 #define VOICE_RX_CAL656_OFF	0x7000
 #define VOICE_RECORD_CAL_OFF	0x6a00	/* INCALL_RECORD SET_CFG on tx, after the combined open (F0964) */
@@ -2464,8 +2464,8 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 	/* callrec-dl-18 step 3 (F1144): stock's 496 B record OOB SET_CFG, after GRAPH_OPEN and before 0x4086 (variant 19) */
 	if (voice_shared.chainrx_variant == 19) {
 		BUILD_BUG_ON(VOICE_CALLREC_OPEN_OFF + VG_CALLREC_V16_REC_LEN > VOICE_CALLREC_CAL496_OFF);
-		BUILD_BUG_ON(VOICE_CALLREC_CAL496_OFF + VG_CALLREC_CAL496_LEN > VOICE_CALLREC_CFG80_OFF);
-		BUILD_BUG_ON(VOICE_CALLREC_CFG80_OFF + VG_CALLREC_CFG80_LEN > VOICE_MAP_SIZE);
+		BUILD_BUG_ON(VOICE_CALLREC_CAL496_OFF + VG_CALLREC_CAL496_LEN > VOICE_CALLREC_CFG96_OFF);
+		BUILD_BUG_ON(VOICE_CALLREC_CFG96_OFF + VG_CALLREC_CFG96_LEN > VOICE_MAP_SIZE);
 		memcpy((u8 *)tx->buf + VOICE_CALLREC_CAL496_OFF, vg_callrec_cal496_spf, VG_CALLREC_CAL496_LEN);
 		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CAL496_OFF,
 					   tx->handle, VG_CALLREC_CAL496_LEN);
@@ -2478,19 +2478,19 @@ static int q6apm_voice_callrec_start(struct device *dev, struct q6apm_voice *tx)
 				     vg_callrec_4086_cfg, sizeof(vg_callrec_4086_cfg));
 	if (ret)
 		return ret;
-	/* callrec-dl-36 (F1186): variant 19 uses stock's order: 0x4654 before 0x455b/0x455a, with the 80 B record
+	/* callrec-dl-36 (F1186): variant 19 uses stock's order: 0x4654 before 0x455b/0x455a, with the 96 B record
 	 * OOB SET_CFG between them (stock: OPEN, OOB 496, 0x4086, 0x4654, OOB 80, 0x455b, 0x455a, PREPARE). */
 	if (voice_shared.chainrx_variant == 19) {
 		ret = q6apm_voice_inband_cfg(dev, tx, "CallRecord 0x4654 cfg", 0x4654, 0x080010d0,
 					     vg_callrec_4654_cfg, sizeof(vg_callrec_4654_cfg));
 		if (ret)
 			return ret;
-		BUILD_BUG_ON(VOICE_CALLREC_CFG80_OFF + VG_CALLREC_CFG80_LEN > VOICE_MAP_SIZE);
-		memcpy((u8 *)tx->buf + VOICE_CALLREC_CFG80_OFF, vg_callrec_cfg80_spf, VG_CALLREC_CFG80_LEN);
-		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CFG80_OFF,
-					   tx->handle, VG_CALLREC_CFG80_LEN);
-		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 80 B row) status %d\n",
-			 VG_CALLREC_CFG80_LEN, ret);
+		BUILD_BUG_ON(VOICE_CALLREC_CFG96_OFF + VG_CALLREC_CFG96_LEN > VOICE_MAP_SIZE);
+		memcpy((u8 *)tx->buf + VOICE_CALLREC_CFG96_OFF, vg_callrec_cfg96_spf, VG_CALLREC_CFG96_LEN);
+		ret = q6apm_voice_oob_send(dev, tx, APM_CMD_SET_CFG, tx->addr + VOICE_CALLREC_CFG96_OFF,
+					   tx->handle, VG_CALLREC_CFG96_LEN);
+		dev_info(dev, "voice: CallRecord record OOB SET_CFG %u B (stock 96 B row, F1194) status %d\n",
+			 VG_CALLREC_CFG96_LEN, ret);
 		if (ret)
 			return ret;
 	}
